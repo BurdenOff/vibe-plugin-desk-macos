@@ -94,16 +94,30 @@ export function helperPath(root: string | null = ROOT): string | null {
   return existsSync(path) ? path : null;
 }
 
+/** The desk meta's `desk`/`kill` service (vibe-plugin-desk, BOFF-16567). */
+interface DeskKillService {
+  kill(source: string): void;
+}
+
 export interface DeskMacosPluginOptions {
   /** Defaults to `process.platform`. */
   platform?: NodeJS.Platform;
-  /** Defaults to the packaged Swift helper. */
-  createNative?: () => MacNativeBridge | null;
+  /**
+   * Defaults to the packaged Swift helper. `onKill` is called when the
+   * person presses "Stop Steward" in the menu bar or the hotkey.
+   */
+  createNative?: (onKill: (source: string) => void) => MacNativeBridge | null;
 }
 
-function defaultNative(): MacNativeBridge | null {
+function defaultNative(
+  onKill: (source: string) => void,
+): MacNativeBridge | null {
   const path = helperPath();
-  return path ? createHelperBridge(spawnHelperBinary(path)) : null;
+  return path
+    ? createHelperBridge(spawnHelperBinary(path), {
+        onEvent: (event) => onKill(event.source),
+      })
+    : null;
 }
 
 export function createDeskMacosPlugin(
@@ -124,7 +138,23 @@ export function createDeskMacosPlugin(
         );
         return;
       }
-      const native = (options.createNative ?? defaultNative)();
+      // The menu bar item and hotkey press the desk meta's kill switch.
+      const onKill = (source: string) => {
+        const kill =
+          hostServices.serviceRegistry?.getService?.<DeskKillService>(
+            "desk",
+            "kill",
+          );
+        if (!kill) {
+          log.error(
+            "Stop Steward was pressed but the desk plugin is not loaded; run `vibe desk kill`",
+          );
+          return;
+        }
+        log.warn(`Stop Steward pressed on this Mac (${source})`);
+        kill.kill(`macos-${source}`);
+      };
+      const native = (options.createNative ?? defaultNative)(onKill);
       if (!native) {
         log.error(
           `the macOS desk helper (bin/${HELPER_BINARY}) is missing from the package`,

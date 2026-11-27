@@ -33,6 +33,15 @@ export interface HelperProcess {
 
 export type SpawnHelper = () => HelperProcess;
 
+/** Unsolicited lines from the helper (no `id`). */
+export type HelperEvent = { event: "kill"; source: "menu" | "hotkey" };
+
+export interface HelperBridgeOptions {
+  now?: () => number;
+  /** The person pressed "Stop Steward" in the menu bar or the hotkey. */
+  onEvent?: (event: HelperEvent) => void;
+}
+
 export const HELPER_LIMITS = {
   /** Longest wait for one helper call. The desk guard's timeout is shorter. */
   callTimeoutMs: 130_000,
@@ -139,10 +148,19 @@ function parseNode(value: unknown, depth: number): MacAxNode {
   return node;
 }
 
+function parseEvent(msg: Json): HelperEvent | null {
+  if (msg["event"] !== "kill") return null;
+  return {
+    event: "kill",
+    source: msg["source"] === "hotkey" ? "hotkey" : "menu",
+  };
+}
+
 export function createHelperBridge(
   spawn: SpawnHelper,
-  now: () => number = Date.now,
+  options: HelperBridgeOptions = {},
 ): MacNativeBridge {
+  const now = options.now ?? Date.now;
   let proc: HelperProcess | null = null;
   let nextId = 1;
   const pending = new Map<number, Pending>();
@@ -165,7 +183,12 @@ export function createHelperBridge(
     } catch {
       return; // Not protocol output (a stray log line): ignore it.
     }
-    if (!isRecord(msg) || typeof msg["id"] !== "number") return;
+    if (!isRecord(msg)) return;
+    if (typeof msg["id"] !== "number") {
+      const event = parseEvent(msg);
+      if (event) options.onEvent?.(event);
+      return;
+    }
     const p = pending.get(msg["id"]);
     if (!p) return; // Cancelled or timed out already.
     pending.delete(msg["id"]);

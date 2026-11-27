@@ -18,15 +18,22 @@ const ctx = {
   dataDir: "/tmp/desk-macos-test",
 } as ProfileContext;
 
-function host() {
+function host(withDesk = true) {
   const providers = new Map<string, unknown>();
+  const kills: string[] = [];
+  const kill = { kill: (source: string) => void kills.push(source) };
   const h: HostServices = {
     serviceRegistry: {
       registerProvider: (_type, provider, name) =>
         void providers.set(name, provider),
+      getService: <T>(plugin: string, name: string) =>
+        // The test registry holds only the desk meta's kill service.
+        (withDesk && plugin === "desk" && name === "kill"
+          ? kill
+          : undefined) as T,
     },
   };
-  return { h, providers };
+  return { h, providers, kills };
 }
 
 describe("desk-macos plugin", () => {
@@ -59,6 +66,33 @@ describe("desk-macos plugin", () => {
     expect(providers.get("desk-macos")).toBeInstanceOf(MacDeskBackend);
     await p.onServerStop?.({ reason: "shutdown" });
     expect(native.closed).toBe(true);
+  });
+
+  it("presses the desk kill switch when the person stops the Steward on the Mac", async () => {
+    let onKill: (source: string) => void = () => undefined;
+    const create = (cb: (source: string) => void) => {
+      onKill = cb;
+      return new FakeMacNative();
+    };
+    const { h, kills } = host();
+    const p = createDeskMacosPlugin(ctx, {
+      platform: "darwin",
+      createNative: create,
+    });
+    await p.onServerStart?.(undefined, h);
+    onKill("menu");
+    expect(kills).toEqual(["macos-menu"]);
+    await p.onServerStop?.();
+
+    const lone = host(false);
+    const q = createDeskMacosPlugin(ctx, {
+      platform: "darwin",
+      createNative: create,
+    });
+    await q.onServerStart?.(undefined, lone.h);
+    onKill("hotkey");
+    expect(lone.kills).toEqual([]);
+    await q.onServerStop?.();
   });
 
   it("registers nothing when the helper is missing", async () => {

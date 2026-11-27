@@ -223,11 +223,23 @@ describe("createHelperBridge", () => {
         f.push("helper log line");
         f.push(JSON.stringify({ id: 999, ok: true }));
         f.push(JSON.stringify([1]));
+        f.push(JSON.stringify({ event: "kill", source: "hotkey" }));
+        f.push(JSON.stringify({ event: "kill", source: "other" }));
+        f.push(JSON.stringify({ event: "unknown" }));
       });
       return ok(id, { accessibility: true, screenRecording: true });
     });
-    const b = createHelperBridge(() => f.proc);
+    const events: unknown[] = [];
+    const b = createHelperBridge(() => f.proc, {
+      onEvent: (e) => void events.push(e),
+    });
     expect((await b.permissions()).accessibility).toBe(true);
+    await Bun.sleep(5);
+    // The person's stop control reaches the plugin; nothing else does.
+    expect(events).toEqual([
+      { event: "kill", source: "hotkey" },
+      { event: "kill", source: "menu" },
+    ]);
   });
 
   it("answers a cancelled call at once and tells the helper to stop", async () => {
@@ -257,7 +269,7 @@ describe("createHelperBridge", () => {
         procs.push(f);
         return f.proc;
       },
-      () => clock,
+      { now: () => clock },
     );
     for (let i = 0; i < HELPER_LIMITS.maxCrashes; i++) {
       const pending = b.permissions();

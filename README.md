@@ -36,6 +36,8 @@ The plugin does not prompt again in the same agent run. Permission state is re-c
 
 While a Steward holds the desk the helper shows a menu bar item ("● Steward <name> in control") and an orange border around every screen. The desk meta turns it on and off through the `showIndicator` hook; the app allow list reads the app in front through the `activeApp` hook.
 
+The menu bar item has "Stop Steward", and Control-Option-Command-K works from anywhere. Both press the desk meta's kill switch (its `desk`/`kill` service): every action in flight is aborted and every approval withdrawn. `vibe desk resume` releases it.
+
 ## How it is built
 
 - `src/backend.ts`: the `DeskBackend` (kind `macos`): permission checks, action dispatch, error mapping, safety hooks.
@@ -55,11 +57,10 @@ These need a real Mac (macOS 14 or later) and are not covered by the tests:
 4. A native app task (for example: focus Notes, click a note, type text) runs from a Steward through the agent with no public tunnel.
 5. Snapshots never contain the value of a password field.
 6. The indicator appears and disappears, and is not in screenshots.
-7. Kill switch: `vibe desk kill` stops an action in flight.
+7. Kill switch: "Stop Steward", the hotkey and `vibe desk kill` each stop an action in flight.
 
 ## Known gaps
 
-- The helper's menu item "Stop Steward" and the Control-Option-Command-K hotkey emit a `kill` event line, but the plugin does not yet pass it to the desk meta's kill switch. Use `vibe desk kill` until it is wired.
 - The release workflow does not yet build, sign and notarize the helper on a macOS runner.
 - Snapshots cover the app in front only, capped at 2,000 nodes and depth 12.
 - Screenshots cover the main display only.
