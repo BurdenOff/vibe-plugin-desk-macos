@@ -1,0 +1,220 @@
+/**
+ * @vibecontrols/vibe-plugin-desk-macos
+ *
+ * The macOS provider for BotManor Stewards desks (BOFF-16565). It registers
+ * a `DeskBackend` under the `desk` provider type, so the desk meta
+ * (`@vibecontrols/vibe-plugin-desk`) can route a Steward's actions to the
+ * person's own Mac. The meta enforces fencing, idempotency, timeouts, local
+ * consent, the app allow list and the kill switch; this plugin does the
+ * macOS work:
+ *
+ *   - input and snapshots with the Accessibility API (AXUIElement, CGEvent);
+ *   - screenshots with ScreenCaptureKit;
+ *   - the "Steward in control" indicator (menu bar item and screen border);
+ *   - the macOS permission prompts (Accessibility, Screen Recording).
+ *
+ * The macOS calls run in `bin/vibe-desk-macos-helper`, a Swift program
+ * shipped in the package (`native/DeskHelper`), started on the first action.
+ *
+ * Desk plugins load only with a valid release signature (BOFF-16561): the
+ * agent refuses this package until it is signed with a key in the agent's
+ * trust root, and it is not a default provider of the desk meta. On any OS
+ * other than macOS the plugin loads but registers no desk.
+ */
+import { existsSync, readFileSync } from "node:fs";
+import { dirname, join as joinPath } from "node:path";
+import { fileURLToPath } from "node:url";
+
+import type {
+  HostServices,
+  PluginStopContext,
+  ProfileContext,
+  VibePlugin,
+  VibePluginFactory,
+} from "@vibecontrols/plugin-sdk/contract";
+import { createLifecycleHooks } from "@vibecontrols/plugin-sdk/lifecycle";
+import { BoundLogger } from "@vibecontrols/plugin-sdk/log";
+
+import { MacDeskBackend } from "./backend.js";
+import { createHelperBridge, spawnHelperBinary } from "./helper-bridge.js";
+import type { MacNativeBridge } from "./native.js";
+
+const PLUGIN_NAME = "desk-macos";
+const PLUGIN_PACKAGE_NAME = "@vibecontrols/vibe-plugin-desk-macos";
+const HELPER_BINARY = "vibe-desk-macos-helper";
+
+/** The provider type the `vibe-plugin-desk` meta routes to. */
+export const DESK_PROVIDER_TYPE = "desk";
+
+/** The package root (the directory holding this package's package.json). */
+function packageRoot(): string | null {
+  try {
+    let dir = dirname(fileURLToPath(import.meta.url));
+    for (let i = 0; i < 10 && dir && dir !== dirname(dir); i++) {
+      const pkgPath = joinPath(dir, "package.json");
+      if (existsSync(pkgPath)) {
+        try {
+          const pkg = JSON.parse(readFileSync(pkgPath, "utf8")) as {
+            name?: string;
+          };
+          if (pkg.name === PLUGIN_PACKAGE_NAME) return dir;
+        } catch {
+          /* malformed package.json: keep walking up */
+        }
+      }
+      dir = dirname(dir);
+    }
+  } catch {
+    /* fall through */
+  }
+  return null;
+}
+
+function getPluginVersion(root: string | null): string {
+  if (!root) return "0.0.0";
+  try {
+    const pkg = JSON.parse(
+      readFileSync(joinPath(root, "package.json"), "utf8"),
+    ) as {
+      version?: string;
+    };
+    return typeof pkg.version === "string" ? pkg.version : "0.0.0";
+  } catch {
+    return "0.0.0";
+  }
+}
+
+const ROOT = packageRoot();
+const PLUGIN_VERSION = getPluginVersion(ROOT);
+
+/** Where the packaged helper lives, or null when it is not there. */
+export function helperPath(root: string | null = ROOT): string | null {
+  if (!root) return null;
+  const path = joinPath(root, "bin", HELPER_BINARY);
+  return existsSync(path) ? path : null;
+}
+
+/** The desk meta's `desk`/`kill` service (vibe-plugin-desk, BOFF-16567). */
+interface DeskKillService {
+  kill(source: string): void;
+}
+
+export interface DeskMacosPluginOptions {
+  /** Defaults to `process.platform`. */
+  platform?: NodeJS.Platform;
+  /**
+   * Defaults to the packaged Swift helper. `onKill` is called when the
+   * person presses "Stop Steward" in the menu bar or the hotkey.
+   */
+  createNative?: (onKill: (source: string) => void) => MacNativeBridge | null;
+}
+
+function defaultNative(
+  onKill: (source: string) => void,
+): MacNativeBridge | null {
+  const path = helperPath();
+  return path
+    ? createHelperBridge(spawnHelperBinary(path), {
+        onEvent: (event) => onKill(event.source),
+      })
+    : null;
+}
+
+export function createDeskMacosPlugin(
+  ctx: ProfileContext,
+  options: DeskMacosPluginOptions = {},
+): VibePlugin {
+  const log = new BoundLogger(ctx.logger, PLUGIN_NAME);
+  const platform = options.platform ?? process.platform;
+  let backend: MacDeskBackend | null = null;
+
+  const lifecycle = createLifecycleHooks({
+    name: PLUGIN_NAME,
+    telemetryEventName: "desk.macos.ready",
+    onInit: async (hostServices: HostServices) => {
+      if (platform !== "darwin") {
+        log.warn(
+          `the macOS desk runs only on macOS; nothing registered on ${platform}`,
+        );
+        return;
+      }
+      // The menu bar item and hotkey press the desk meta's kill switch.
+      const onKill = (source: string) => {
+        const kill =
+          hostServices.serviceRegistry?.getService?.<DeskKillService>(
+            "desk",
+            "kill",
+          );
+        if (!kill) {
+          log.error(
+            "Stop Steward was pressed but the desk plugin is not loaded; run `vibe desk kill`",
+          );
+          return;
+        }
+        log.warn(`Stop Steward pressed on this Mac (${source})`);
+        kill.kill(`macos-${source}`);
+      };
+      const native = (options.createNative ?? defaultNative)(onKill);
+      if (!native) {
+        log.error(
+          `the macOS desk helper (bin/${HELPER_BINARY}) is missing from the package`,
+        );
+        return;
+      }
+      backend = new MacDeskBackend(native, { onWarn: (m) => log.warn(m) });
+      hostServices.serviceRegistry?.registerProvider?.(
+        DESK_PROVIDER_TYPE,
+        backend,
+        PLUGIN_NAME,
+      );
+      log.info("macOS desk ready");
+    },
+    onShutdown: async (context?: PluginStopContext) => {
+      const current = backend;
+      backend = null;
+      await current?.close();
+      log.info(`macOS desk stopped (${context?.reason ?? "shutdown"})`);
+    },
+  });
+
+  return {
+    name: PLUGIN_NAME,
+    version: PLUGIN_VERSION,
+    description:
+      "macOS desk for BotManor Stewards: the person's own Mac, with their consent",
+    tags: ["backend", "integration"],
+    capabilities: {
+      // The helper is a child process.
+      subprocess: true,
+      audit: true,
+      telemetry: true,
+    },
+    onServerStart: lifecycle.onServerStart,
+    onServerStop: lifecycle.onServerStop,
+  };
+}
+
+export const createPlugin: VibePluginFactory = (
+  ctx: ProfileContext,
+): VibePlugin => createDeskMacosPlugin(ctx);
+
+export default createPlugin;
+
+export {
+  MAC_ACTIONS,
+  MacDeskBackend,
+  permissionMessage,
+  REQUIRED_PERMISSIONS,
+} from "./backend.js";
+export {
+  createHelperBridge,
+  type HelperProcess,
+  HELPER_LIMITS,
+} from "./helper-bridge.js";
+export {
+  type MacAppInfo,
+  type MacNativeBridge,
+  MacNativeError,
+  type MacPermission,
+  type MacPermissions,
+} from "./native.js";

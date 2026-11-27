@@ -1,0 +1,26 @@
+node_modules/
+dist/
+coverage/
+*.tgz
+.env
+.env.local
+.vibe-env.json
+bun.lock.workspace
+.package.npm.json
+.package.workspace.json
+.claude/
+.DS_Store
+*.log
+sanity.log
+.npmrc
+temp/
+
+.build-sha
+**/.build-sha
+.playwright-cli/
+junit.xml
+.eslintcache
+
+# Swift helper build output
+native/DeskHelper/.build/
+bin/
