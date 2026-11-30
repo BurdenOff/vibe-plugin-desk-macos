@@ -1,4 +1,4 @@
-# vendored from algoshred/ci-workflows@c67a7305dbc42a7c9423f4fb196a568ab5f5ee2e # v2026.1127.2
+# vendored from algoshred/ci-workflows@1c3289b9b41af7b4b06c08c5ef97ed4e6025e233
 # source: templates/plugin/release.yml. Do not edit: regenerate with scripts/vendor.ts in algoshred/ci-workflows.
 # Release caller for a public vibe plugin (plan sections 8.3 and 10.7).
 #
@@ -9,8 +9,8 @@
 #
 # node-lib-release.yml runs a frozen install, `boff sanity --force` (format
 # check, lint, bun check, build with `tsc --emitDeclarationOnly`, tests), stamps
-# the version, rebuilds, checks the tarball and publishes with npm provenance
-# (these repositories are public). common-release-finalize.yml then waits until
+# the version, rebuilds, checks the tarball and publishes, with npm provenance
+# when the repository is public (npm refuses provenance from a private one). common-release-finalize.yml then waits until
 # npm actually serves the version, verifies the tarball digest, tags the
 # released commit and creates the GitHub Release.
 #
@@ -60,7 +60,12 @@ jobs:
       package-name: '@vibecontrols/${{ github.event.repository.name }}'
       version: ${{ inputs.version || '' }}
       verify-command: ./node_modules/.bin/boff sanity --force
-      provenance: true
+      # npm accepts --provenance only from a public source repository and
+      # rejects the publish (E422) from a private one, so a private plugin
+      # repository (for example vibe-plugin-desk-macos) publishes without it.
+      # Public repositories keep provenance. The plugin signature below is
+      # independent of provenance and stays on either way.
+      provenance: ${{ !github.event.repository.private }}
       # Plugin signing (BOFF-16561): a repository whose plugin the agent
       # requires to be signed (every desk plugin) sets the variable
       # VIBE_PLUGIN_SIGNING_KEY_ID and the secret VIBE_PLUGIN_SIGNING_KEY.
