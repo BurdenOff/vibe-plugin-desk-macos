@@ -1,35 +1,136 @@
 // vibe-desk-macos-helper: the macOS half of @vibecontrols/vibe-plugin-desk-macos
-// (BOFF-16565).
+// (BOFF-16565, BOFF-17995).
 //
-// It reads one JSON request per line on stdin and answers one JSON line per
-// request on stdout (protocol: src/native.ts). It also writes unsolicited
-// event lines, `{"event":"kill","source":"menu"}`, when the person presses
-// "Stop Steward" in the menu bar or the kill-switch hotkey
-// (Control-Option-Command-K).
+// It ships as an app bundle, "VibeControls Desk Helper.app" (bundle id
+// com.vibecontrols.desk-helper), and the plugin starts it through
+// LaunchServices (`open -n -g`), so macOS treats it as its own responsible
+// process: the Accessibility and Screen Recording entries in System Settings
+// name "VibeControls Desk Helper", not the agent's `bun`.
+//
+// Transport. Started with `--socket <path> --token <token>`, the helper
+// connects to the plugin's Unix socket at <path>, sends one hello line,
+// `{"hello":{"token":"<token>","pid":<pid>,"protocol":1}}`, and then speaks
+// the protocol over that socket. Without `--socket` it speaks it on
+// stdin/stdout (development). Either way it reads one JSON request per line
+// and answers one JSON line per request (protocol: src/native.ts). It also
+// writes unsolicited event lines, `{"event":"kill","source":"menu"}`, when
+// the person presses "Stop Steward" in the menu bar or the kill-switch hotkey
+// (Control-Option-Command-K). When the connection closes it exits, so a
+// launch without a plugin on the other end (a double-click, or the
+// "Quit & Reopen" button macOS offers after a Screen Recording grant) ends at
+// once.
 //
 //   Accessibility API  snapshots (AXUIElement tree), focus, AXPress
 //   CGEvent            mouse, keyboard and scroll input
 //   ScreenCaptureKit   screenshots (macOS 14+), with the indicator excluded
 //   AppKit             the "Steward in control" menu bar item and border
+//   Carbon             the kill-switch hotkey (RegisterEventHotKey), which
+//                      needs no permission, so it works before and after the
+//                      Accessibility grant without a restart
 //
 // Secure text fields are never read: their values are not put in snapshots.
 // The helper keeps no state across runs and writes nothing to disk.
 
 import AppKit
 import ApplicationServices
+import Carbon.HIToolbox
 import Foundation
 import ScreenCaptureKit
 
-// MARK: - Output
+// MARK: - Transport
+
+/// Where protocol lines go and come from: the plugin's socket, or stdin/stdout.
+var inputFd: Int32 = STDIN_FILENO
+var outputFd: Int32 = STDOUT_FILENO
 
 let outputLock = NSLock()
 
+/// Write all of `data` to the output, or exit: a plugin that stopped reading
+/// is gone, and a helper nobody listens to must not keep control of the Mac.
+func writeAll(_ data: Data) {
+    data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
+        guard var pointer = raw.baseAddress else { return }
+        var left = raw.count
+        while left > 0 {
+            let written = Darwin.write(outputFd, pointer, left)
+            if written < 0 {
+                if errno == EINTR { continue }
+                exit(0)
+            }
+            left -= written
+            pointer = pointer.advanced(by: written)
+        }
+    }
+}
+
 func emit(_ object: [String: Any]) {
-    guard let data = try? JSONSerialization.data(withJSONObject: object, options: []) else { return }
+    guard var data = try? JSONSerialization.data(withJSONObject: object, options: []) else { return }
+    data.append(0x0A)
     outputLock.lock()
-    FileHandle.standardOutput.write(data)
-    FileHandle.standardOutput.write(Data([0x0A]))
+    writeAll(data)
     outputLock.unlock()
+}
+
+/// Reads newline-terminated lines from a file descriptor.
+final class LineReader {
+    private let fd: Int32
+    private var buffer = Data()
+    private var chunk = [UInt8](repeating: 0, count: 64 * 1024)
+
+    init(fd: Int32) { self.fd = fd }
+
+    /// The next line without its newline, or nil at end of input.
+    func next() -> String? {
+        while true {
+            if let newline = buffer.firstIndex(of: 0x0A) {
+                let line = buffer[buffer.startIndex..<newline]
+                buffer.removeSubrange(buffer.startIndex...newline)
+                return String(decoding: line, as: UTF8.self)
+            }
+            let count = chunk.withUnsafeMutableBytes { Darwin.read(fd, $0.baseAddress, $0.count) }
+            if count < 0 && errno == EINTR { continue }
+            if count <= 0 {
+                if buffer.isEmpty { return nil }
+                let rest = String(decoding: buffer, as: UTF8.self)
+                buffer.removeAll()
+                return rest
+            }
+            buffer.append(contentsOf: chunk[0..<count])
+        }
+    }
+}
+
+/// Connect to the plugin's Unix socket. Nil when it cannot be reached.
+func connectSocket(_ path: String) -> Int32? {
+    var address = sockaddr_un()
+    let bytes = Array(path.utf8)
+    guard bytes.count < MemoryLayout.size(ofValue: address.sun_path) else { return nil }
+    let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+    guard fd >= 0 else { return nil }
+    address.sun_family = sa_family_t(AF_UNIX)
+    address.sun_len = UInt8(MemoryLayout<sockaddr_un>.size)
+    withUnsafeMutableBytes(of: &address.sun_path) { raw in
+        raw.copyBytes(from: bytes)
+    }
+    let connected = withUnsafePointer(to: &address) { pointer in
+        pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+            connect(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
+        }
+    }
+    guard connected == 0 else {
+        close(fd)
+        return nil
+    }
+    var on: Int32 = 1
+    setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, socklen_t(MemoryLayout<Int32>.size))
+    return fd
+}
+
+/// The value after `name` in the command line, if any.
+func argument(_ name: String) -> String? {
+    let args = CommandLine.arguments
+    guard let index = args.firstIndex(of: name), index + 1 < args.count else { return nil }
+    return args[index + 1]
 }
 
 struct HelperError: Error {
@@ -55,20 +156,33 @@ func permissionState() -> [String: Any] {
     ["accessibility": AXIsProcessTrusted(), "screenRecording": CGPreflightScreenCaptureAccess()]
 }
 
-func requestPermissions(_ names: [String]) -> [String: Any] {
-    if names.contains("accessibility") && !AXIsProcessTrusted() {
-        let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
-        _ = AXIsProcessTrustedWithOptions(options)
-        openSettings("Privacy_Accessibility")
+/// Ask macOS for the missing permissions. macOS shows its own alert only the
+/// first time an app asks, so the plugin sets `openSettings` on a repeat
+/// request and the helper then opens System Settings at the pane of the first
+/// permission still missing. The first request never opens the pane: the
+/// alert would open behind System Settings.
+func requestPermissions(_ names: [String], openSettings: Bool) -> [String: Any] {
+    // The prompts are UI: ask for them on the main thread.
+    DispatchQueue.main.sync {
+        if names.contains("accessibility") && !AXIsProcessTrusted() {
+            let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
+            _ = AXIsProcessTrustedWithOptions(options)
+        }
+        if names.contains("screenRecording") && !CGPreflightScreenCaptureAccess() {
+            _ = CGRequestScreenCaptureAccess()
+        }
     }
-    if names.contains("screenRecording") && !CGPreflightScreenCaptureAccess() {
-        _ = CGRequestScreenCaptureAccess()
-        openSettings("Privacy_ScreenCapture")
+    if openSettings {
+        if names.contains("accessibility") && !AXIsProcessTrusted() {
+            openSettingsPane("Privacy_Accessibility")
+        } else if names.contains("screenRecording") && !CGPreflightScreenCaptureAccess() {
+            openSettingsPane("Privacy_ScreenCapture")
+        }
     }
     return permissionState()
 }
 
-func openSettings(_ anchor: String) {
+func openSettingsPane(_ anchor: String) {
     if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?\(anchor)") {
         DispatchQueue.main.async { NSWorkspace.shared.open(url) }
     }
@@ -385,12 +499,25 @@ final class Indicator: NSObject {
 let indicator = Indicator()
 
 /// Control-Option-Command-K presses the kill switch from anywhere.
+///
+/// A Carbon hot key needs no privacy permission. The earlier NSEvent global
+/// monitor needed Accessibility and, when it was installed before the grant,
+/// stayed dead until the helper restarted (BOFF-17995).
+var killHotKey: EventHotKeyRef?
+
 func installKillHotkey() {
-    let wanted: NSEvent.ModifierFlags = [.control, .option, .command]
-    NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { event in
-        if event.modifierFlags.intersection(.deviceIndependentFlagsMask) == wanted && event.keyCode == 40 {
-            emit(["event": "kill", "source": "hotkey"])
-        }
+    var pressed = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
+    let handlerStatus = InstallEventHandler(GetApplicationEventTarget(), { _, _, _ in
+        emit(["event": "kill", "source": "hotkey"])
+        return noErr
+    }, 1, &pressed, nil, nil)
+    // 'VDKH': this helper's hot key signature.
+    let id = EventHotKeyID(signature: OSType(0x5644_4B48), id: 1)
+    let modifiers = UInt32(controlKey | optionKey | cmdKey)
+    let status = RegisterEventHotKey(UInt32(kVK_ANSI_K), modifiers, id, GetApplicationEventTarget(), 0, &killHotKey)
+    if handlerStatus != noErr || status != noErr {
+        // stderr goes nowhere under LaunchServices: tell the plugin, which logs it.
+        emit(["event": "warning", "message": "the kill hotkey Control-Option-Command-K could not be registered (\(handlerStatus), \(status)); use Stop Steward in the menu bar or `vibe desk kill`"])
     }
 }
 
@@ -410,7 +537,11 @@ func handle(_ id: Int, _ method: String, _ params: [String: Any]) {
         let result: Any?
         switch method {
         case "permissions": result = permissionState()
-        case "requestPermissions": result = requestPermissions((params["permissions"] as? [String]) ?? [])
+        case "requestPermissions":
+            result = requestPermissions(
+                (params["permissions"] as? [String]) ?? [],
+                openSettings: (params["openSettings"] as? Bool) ?? false
+            )
         case "screenshot": result = try screenshot()
         case "snapshot": result = try snapshot()
         case "click":
@@ -453,8 +584,8 @@ func handle(_ id: Int, _ method: String, _ params: [String: Any]) {
     }
 }
 
-func readLoop() {
-    while let line = readLine(strippingNewline: true) {
+func readLoop(_ reader: LineReader) {
+    while let line = reader.next() {
         guard let data = line.data(using: .utf8),
               let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let id = object["id"] as? Int,
@@ -470,12 +601,26 @@ func readLoop() {
             handle(id, method, params)
         }
     }
-    // stdin closed: the agent is gone.
+    // The plugin closed the connection (or stdin): the agent is gone.
     exit(0)
+}
+
+// A write to a connection the plugin closed must end in exit(0), not SIGPIPE.
+signal(SIGPIPE, SIG_IGN)
+
+if let socketPath = argument("--socket") {
+    guard let fd = connectSocket(socketPath) else {
+        FileHandle.standardError.write(Data("vibe-desk-macos-helper: cannot connect to the desk plugin\n".utf8))
+        exit(1)
+    }
+    inputFd = fd
+    outputFd = fd
+    emit(["hello": ["token": argument("--token") ?? "", "pid": Int(getpid()), "protocol": 1]])
 }
 
 let app = NSApplication.shared
 app.setActivationPolicy(.accessory)
 installKillHotkey()
-Thread.detachNewThread(readLoop)
+let reader = LineReader(fd: inputFd)
+Thread.detachNewThread { readLoop(reader) }
 app.run()

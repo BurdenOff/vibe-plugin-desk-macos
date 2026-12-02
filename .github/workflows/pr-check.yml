@@ -43,10 +43,43 @@ jobs:
     permissions:
       contents: read
 
+  # Repository specific (BOFF-17995): the release builds the Swift helper app
+  # on macOS, so every PR proves that the release verify and build commands
+  # still pass there, on the same runner image the release uses.
+  macos-helper:
+    name: macOS helper build
+    runs-on: macos-15
+    timeout-minutes: 40
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          # No binary cache saves from pull requests: saves are billed egress (BOFF-17809).
+          no-cache: ${{ github.event_name == 'pull_request' }}
+          bun-version-file: .bun-version
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Release verify command
+        run: ./node_modules/.bin/boff sanity --force
+
+      - name: Release build command
+        run: bash scripts/release-build.sh
+
   pr-gate:
     name: PR Gate
     if: always()
-    needs: [checks, security]
+    needs: [checks, security, macos-helper]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions: {}

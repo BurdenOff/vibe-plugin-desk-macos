@@ -79,7 +79,7 @@
   "files": [
     "dist/**/*",
     "!dist/**/*.map",
-    "bin/vibe-desk-macos-helper",
+    "bin/VibeControls Desk Helper.app/**",
     "README.md",
     "LICENSE",
     "vibe-plugin.sig.json"

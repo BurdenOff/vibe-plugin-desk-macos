@@ -70,7 +70,17 @@ jobs:
       # fails if package.json says otherwise.
       package-name: '@vibecontrols/${{ github.event.repository.name }}'
       version: ${{ inputs.version || '' }}
+      # The package ships a Swift helper app that only builds on macOS
+      # (BOFF-17995), so the build job runs on a GitHub-hosted macOS runner
+      # instead of the default ubuntu-latest (also GitHub-hosted). The publish
+      # job stays on ubuntu-latest. scripts/release-build.sh builds dist/ and
+      # "bin/VibeControls Desk Helper.app" (universal, signed as
+      # com.vibecontrols.desk-helper) after the version stamp and before the
+      # plugin signature below, so the signature covers the helper too.
+      runs-on: macos-15
+      timeout-minutes: 40
       verify-command: ./node_modules/.bin/boff sanity --force
+      build-command: bash scripts/release-build.sh
       # No provenance input: under oidc npm attaches provenance itself for a
       # public repository (and omits it for a private one). The plugin
       # signature below is independent of provenance.

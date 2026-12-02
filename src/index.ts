@@ -13,8 +13,11 @@
  *   - the "Steward in control" indicator (menu bar item and screen border);
  *   - the macOS permission prompts (Accessibility, Screen Recording).
  *
- * The macOS calls run in `bin/vibe-desk-macos-helper`, a Swift program
- * shipped in the package (`native/DeskHelper`), started on the first action.
+ * The macOS calls run in "bin/VibeControls Desk Helper.app", a Swift app
+ * shipped in the package (`native/DeskHelper`). It is opened through
+ * LaunchServices on the first action, so macOS lists its permissions under
+ * its own name (BOFF-17995), and it talks to the plugin over a private Unix
+ * socket (`helper-launch.ts`).
  *
  * Desk plugins load only with a valid release signature (BOFF-16561): the
  * agent refuses this package until it is signed with a key in the agent's
@@ -36,12 +39,16 @@ import { createLifecycleHooks } from "@vibecontrols/plugin-sdk/lifecycle";
 import { BoundLogger } from "@vibecontrols/plugin-sdk/log";
 
 import { MacDeskBackend } from "./backend.js";
-import { createHelperBridge, spawnHelperBinary } from "./helper-bridge.js";
+import { createHelperBridge } from "./helper-bridge.js";
+import {
+  HELPER_APP_NAME,
+  helperAppPath,
+  spawnHelperApp,
+} from "./helper-launch.js";
 import type { MacNativeBridge } from "./native.js";
 
 const PLUGIN_NAME = "desk-macos";
 const PLUGIN_PACKAGE_NAME = "@vibecontrols/vibe-plugin-desk-macos";
-const HELPER_BINARY = "vibe-desk-macos-helper";
 
 /** The provider type the `vibe-plugin-desk` meta routes to. */
 export const DESK_PROVIDER_TYPE = "desk";
@@ -87,11 +94,9 @@ function getPluginVersion(root: string | null): string {
 const ROOT = packageRoot();
 const PLUGIN_VERSION = getPluginVersion(ROOT);
 
-/** Where the packaged helper lives, or null when it is not there. */
+/** Where the packaged helper app lives, or null when it is not there. */
 export function helperPath(root: string | null = ROOT): string | null {
-  if (!root) return null;
-  const path = joinPath(root, "bin", HELPER_BINARY);
-  return existsSync(path) ? path : null;
+  return helperAppPath(root);
 }
 
 /** The desk meta's `desk`/`kill` service (vibe-plugin-desk, BOFF-16567). */
@@ -109,13 +114,19 @@ export interface DeskMacosPluginOptions {
   createNative?: (onKill: (source: string) => void) => MacNativeBridge | null;
 }
 
-function defaultNative(
+/** The packaged helper app, or null when the package has none. */
+export function createDefaultNative(
   onKill: (source: string) => void,
+  onWarning: (message: string) => void,
+  root: string | null = ROOT,
 ): MacNativeBridge | null {
-  const path = helperPath();
+  const path = helperPath(root);
   return path
-    ? createHelperBridge(spawnHelperBinary(path), {
-        onEvent: (event) => onKill(event.source),
+    ? createHelperBridge(spawnHelperApp(path), {
+        onEvent: (event) => {
+          if (event.event === "kill") onKill(event.source);
+          else onWarning(event.message);
+        },
       })
     : null;
 }
@@ -154,10 +165,14 @@ export function createDeskMacosPlugin(
         log.warn(`Stop Steward pressed on this Mac (${source})`);
         kill.kill(`macos-${source}`);
       };
-      const native = (options.createNative ?? defaultNative)(onKill);
+      const native = options.createNative
+        ? options.createNative(onKill)
+        : createDefaultNative(onKill, (message) =>
+            log.warn(`macOS desk helper: ${message}`),
+          );
       if (!native) {
         log.error(
-          `the macOS desk helper (bin/${HELPER_BINARY}) is missing from the package`,
+          `the macOS desk helper (bin/${HELPER_APP_NAME}) is missing from the package`,
         );
         return;
       }
@@ -184,7 +199,7 @@ export function createDeskMacosPlugin(
       "macOS desk for BotManor Stewards: the person's own Mac, with their consent",
     tags: ["backend", "integration"],
     capabilities: {
-      // The helper is a child process.
+      // The helper app is opened with /usr/bin/open.
       subprocess: true,
       audit: true,
       telemetry: true,
@@ -212,9 +227,16 @@ export {
   HELPER_LIMITS,
 } from "./helper-bridge.js";
 export {
+  HELPER_APP_NAME,
+  HELPER_EXECUTABLE,
+  LAUNCH_LIMITS,
+  spawnHelperApp,
+} from "./helper-launch.js";
+export {
   type MacAppInfo,
   type MacNativeBridge,
   MacNativeError,
   type MacPermission,
   type MacPermissions,
+  type RequestPermissionsOptions,
 } from "./native.js";

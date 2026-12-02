@@ -1,4 +1,7 @@
 import { describe, expect, it } from "bun:test";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 import type {
   HostServices,
@@ -6,6 +9,7 @@ import type {
 } from "@vibecontrols/plugin-sdk/contract";
 
 import createPluginDefault, {
+  createDefaultNative,
   createDeskMacosPlugin,
   createPlugin,
   helperPath,
@@ -107,6 +111,31 @@ describe("desk-macos plugin", () => {
     expect(helperPath()).toBeNull();
     expect(helperPath(null)).toBeNull();
     await p.onServerStop?.();
+  });
+
+  it("builds the default bridge only when the package has the helper app", async () => {
+    const noop = () => undefined;
+    expect(createDefaultNative(noop, noop, null)).toBeNull();
+    const root = mkdtempSync(join(tmpdir(), "desk-macos-root-"));
+    try {
+      expect(createDefaultNative(noop, noop, root)).toBeNull();
+      const exe = join(
+        root,
+        "bin",
+        "VibeControls Desk Helper.app",
+        "Contents",
+        "MacOS",
+        "vibe-desk-macos-helper",
+      );
+      mkdirSync(join(exe, ".."), { recursive: true });
+      writeFileSync(exe, "");
+      // Nothing is launched until the first call.
+      const bridge = createDefaultNative(noop, noop, root);
+      expect(bridge).not.toBeNull();
+      await bridge?.close();
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 
   it("looks for the default helper in the package on macOS", async () => {
