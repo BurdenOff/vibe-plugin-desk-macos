@@ -52,10 +52,38 @@ describe("macOS permissions", () => {
     ).toBe(false);
   });
 
+  it("prompts again only after the re-prompt interval", async () => {
+    let clock = 0;
+    const native = new FakeMacNative({ permissions: { accessibility: false } });
+    const b = new MacDeskBackend(native, {
+      now: () => clock,
+      permissionTtlMs: 0,
+      repromptAfterMs: 60_000,
+    });
+    await act(b, { type: "key", keys: ["a"] });
+    clock += 59_999;
+    await act(b, { type: "key", keys: ["a"] });
+    expect(native.prompts).toEqual([["accessibility"]]);
+    // For example after the person removed a stale entry in System Settings.
+    clock += 1;
+    await act(b, { type: "key", keys: ["a"] });
+    expect(native.prompts).toEqual([["accessibility"], ["accessibility"]]);
+  });
+
+  it("explains a stale grant left by an updated helper", () => {
+    expect(permissionMessage("accessibility", "X")).toContain(
+      "select X, remove it with the minus button, then try again and allow it",
+    );
+  });
+
   it("names Screen Recording for screenshots", () => {
     expect(permissionMessage("screenRecording", "X")).toContain(
       "Screen & System Audio Recording",
     );
+    expect(permissionMessage("screenRecording", "X")).toContain(
+      "choose Quit & Reopen",
+    );
+    expect(permissionMessage("accessibility", "X")).not.toContain("Reopen");
     expect(REQUIRED_PERMISSIONS.screenshot).toEqual(["screenRecording"]);
     expect(REQUIRED_PERMISSIONS.click).toEqual(["accessibility"]);
   });

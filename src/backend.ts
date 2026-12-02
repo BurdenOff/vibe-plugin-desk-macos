@@ -77,7 +77,12 @@ export function permissionMessage(
   return (
     `macOS has not given ${appLabel} ${permission === "accessibility" ? "Accessibility" : "Screen Recording"} access, ` +
     `so a Steward cannot ${permission === "accessibility" ? "read or control apps" : "see the screen"} on this Mac. ` +
-    `Open System Settings > Privacy & Security > ${SETTINGS_PANE[permission]}, turn on ${appLabel}, then try again.`
+    `Open System Settings > Privacy & Security > ${SETTINGS_PANE[permission]}, turn on ${appLabel}, then try again. ` +
+    `If ${appLabel} is already on there, the helper was updated and macOS still holds the old build's permission: ` +
+    `select ${appLabel}, remove it with the minus button, then try again and allow it.` +
+    (permission === "screenRecording"
+      ? ` If macOS offers to quit and reopen ${appLabel}, choose Quit & Reopen: the desk starts it again on the next action.`
+      : "")
   );
 }
 
@@ -86,6 +91,12 @@ export interface MacDeskOptions {
   permissionTtlMs?: number;
   /** The app the person must allow, as System Settings lists it. */
   appLabel?: string;
+  /**
+   * The least time between two macOS prompts for one permission. A person who
+   * removed a stale entry in System Settings gets a fresh prompt on a later
+   * action, but a Steward retrying in a loop cannot stack up alerts.
+   */
+  repromptAfterMs?: number;
   now?: () => number;
   onWarn?: (message: string) => void;
 }
@@ -103,9 +114,10 @@ export class MacDeskBackend implements DeskBackend {
   readonly actions: readonly DeskActionType[] = MAC_ACTIONS;
 
   private cached: { at: number; value: MacPermissions } | null = null;
-  // Each permission prompt is shown at most once per agent run; after that the
+  // When each permission was last prompted for. Within `repromptAfterMs` the
   // person is pointed at System Settings instead of being prompted again.
-  private readonly prompted = new Set<MacPermission>();
+  private readonly prompted = new Map<MacPermission, number>();
+  private readonly repromptAfterMs: number;
   private readonly ttlMs: number;
   private readonly appLabel: string;
   private readonly now: () => number;
@@ -116,6 +128,7 @@ export class MacDeskBackend implements DeskBackend {
   ) {
     this.ttlMs = options.permissionTtlMs ?? 5_000;
     this.appLabel = options.appLabel ?? "VibeControls Desk Helper";
+    this.repromptAfterMs = options.repromptAfterMs ?? 120_000;
     this.now = options.now ?? Date.now;
   }
 
@@ -138,9 +151,13 @@ export class MacDeskBackend implements DeskBackend {
   ): Promise<MacPermission[]> {
     let state = await this.permissions(signal);
     let missing = needed.filter((p) => !state[p]);
-    const toPrompt = missing.filter((p) => !this.prompted.has(p));
+    const at = this.now();
+    const toPrompt = missing.filter((p) => {
+      const last = this.prompted.get(p);
+      return last === undefined || at - last >= this.repromptAfterMs;
+    });
     if (toPrompt.length) {
-      for (const p of toPrompt) this.prompted.add(p);
+      for (const p of toPrompt) this.prompted.set(p, at);
       state = await this.native.requestPermissions(toPrompt, { signal });
       this.cached = { at: this.now(), value: state };
       missing = needed.filter((p) => !state[p]);

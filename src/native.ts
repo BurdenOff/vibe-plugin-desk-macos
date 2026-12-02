@@ -6,9 +6,10 @@
  * resolution, results, cancellation) is tested on any OS against a fake, and
  * the macOS-only code is one small process:
  *
- *   - production: `vibe-desk-macos-helper`, a Swift program shipped in the
- *     package (`native/DeskHelper`), driven over JSON lines on stdin/stdout
- *     (`helper-bridge.ts`). It uses the Accessibility API (AXUIElement,
+ *   - production: "VibeControls Desk Helper.app", a Swift program shipped in
+ *     the package (`native/DeskHelper`), opened through LaunchServices and
+ *     driven over JSON lines on a private Unix socket (`helper-launch.ts`,
+ *     `helper-bridge.ts`). It uses the Accessibility API (AXUIElement,
  *     CGEvent) for snapshots and input and ScreenCaptureKit for screenshots;
  *   - tests: `FakeMacNative` in `__tests__/fake-native.ts`.
  *

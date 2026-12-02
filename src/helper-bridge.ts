@@ -1,6 +1,8 @@
 /**
- * {@link MacNativeBridge} over the Swift helper process (JSON lines on
- * stdin/stdout, protocol in `native.ts`).
+ * {@link MacNativeBridge} over the Swift helper (JSON lines, protocol in
+ * `native.ts`). The transport is a {@link SpawnHelper}: in production the
+ * helper app opened through LaunchServices and a private Unix socket
+ * (`helper-launch.ts`).
  *
  * The helper starts on the first call and is restarted after it exits. A
  * helper that keeps crashing (three exits within ten seconds) is not
@@ -25,9 +27,13 @@ import {
 /** A running helper, as {@link createHelperBridge} sees it. */
 export interface HelperProcess {
   write(line: string): void;
-  /** stdout split into lines. Ends when the process exits. */
+  /** The helper's output split into lines. Ends when the helper is gone. */
   lines: AsyncIterable<string>;
   kill(): void;
+  /**
+   * Settles when the helper is gone. A string value says why, and becomes
+   * the message of the calls that were waiting.
+   */
   exited: Promise<unknown>;
 }
 
@@ -214,10 +220,15 @@ export function createHelperBridge(
         // The stream broke; the exit handler below cleans up.
       }
     })();
-    void child.exited.then(() => {
+    void child.exited.then((reason: unknown) => {
       if (proc === child) proc = null;
       failAll(
-        new MacNativeError("HELPER_FAILED", "the macOS desk helper exited"),
+        new MacNativeError(
+          "HELPER_FAILED",
+          typeof reason === "string" && reason
+            ? reason
+            : "the macOS desk helper exited",
+        ),
       );
       if (closed) return;
       const t = now();
@@ -381,45 +392,5 @@ export function createHelperBridge(
       child.kill();
       await child.exited;
     },
-  };
-}
-
-/** Split a byte stream into lines. */
-export async function* splitLines(
-  stream: AsyncIterable<Uint8Array>,
-): AsyncIterable<string> {
-  const decoder = new TextDecoder();
-  let buffer = "";
-  for await (const chunk of stream) {
-    buffer += decoder.decode(chunk, { stream: true });
-    let nl = buffer.indexOf("\n");
-    while (nl >= 0) {
-      const line = buffer.slice(0, nl).trim();
-      buffer = buffer.slice(nl + 1);
-      if (line) yield line;
-      nl = buffer.indexOf("\n");
-    }
-  }
-  const rest = (buffer + decoder.decode()).trim();
-  if (rest) yield rest;
-}
-
-/** Run the helper binary with Bun. */
-export function spawnHelperBinary(path: string): SpawnHelper {
-  return () => {
-    const child = Bun.spawn([path], {
-      stdin: "pipe",
-      stdout: "pipe",
-      stderr: "inherit",
-    });
-    return {
-      write: (line) => {
-        child.stdin.write(line);
-        void child.stdin.flush();
-      },
-      lines: splitLines(child.stdout),
-      kill: () => child.kill(),
-      exited: child.exited,
-    };
   };
 }

@@ -5,7 +5,6 @@ import {
   createHelperBridge,
   HELPER_LIMITS,
   type HelperProcess,
-  splitLines,
 } from "../helper-bridge.js";
 import { MacNativeError } from "../native.js";
 
@@ -293,19 +292,5 @@ describe("createHelperBridge", () => {
     const pending = b.permissions({ signal: c.signal });
     await expect(pending).rejects.toThrow("could not reach");
     await b.close();
-  });
-});
-
-describe("splitLines", () => {
-  it("splits chunks on newlines, across chunk borders", async () => {
-    async function* chunks() {
-      const enc = new TextEncoder();
-      yield enc.encode('{"a":1}\n{"b"');
-      yield enc.encode(":2}\n\n  \n");
-      yield enc.encode('{"c":3}');
-    }
-    const out: string[] = [];
-    for await (const line of splitLines(chunks())) out.push(line);
-    expect(out).toEqual(['{"a":1}', '{"b":2}', '{"c":3}']);
   });
 });

@@ -1,6 +1,6 @@
 // swift-tools-version:5.9
-// The macOS desk helper (BOFF-16565). Built on macOS only:
-//   bash scripts/build-helper.sh   ->  bin/vibe-desk-macos-helper (universal)
+// The macOS desk helper (BOFF-16565, BOFF-17995). Built on macOS only:
+//   bash scripts/build-helper.sh   ->  "bin/VibeControls Desk Helper.app" (universal)
 import PackageDescription
 
 let package = Package(
@@ -13,6 +13,7 @@ let package = Package(
             linkerSettings: [
                 .linkedFramework("AppKit"),
                 .linkedFramework("ApplicationServices"),
+                .linkedFramework("Carbon"),
                 .linkedFramework("ScreenCaptureKit"),
             ]
         )
