@@ -89,17 +89,27 @@ export interface CallOptions {
   signal?: AbortSignal;
 }
 
+export interface RequestPermissionsOptions extends CallOptions {
+  /**
+   * Also open System Settings at the pane of the first missing permission.
+   * For a repeat request: macOS shows its own alert only the first time an
+   * app asks, so a later request would otherwise show nothing at all.
+   */
+  openSettings?: boolean;
+}
+
 /** Everything the macOS desk asks of macOS. */
 export interface MacNativeBridge {
   /** Current permission state. Never prompts. */
   permissions(options?: CallOptions): Promise<MacPermissions>;
   /**
    * Ask macOS to show its permission prompts for the missing permissions
-   * (and open System Settings at the right pane). Returns the state after.
+   * (and, with `openSettings`, open System Settings at the right pane).
+   * Returns the state after.
    */
   requestPermissions(
     missing: readonly MacPermission[],
-    options?: CallOptions,
+    options?: RequestPermissionsOptions,
   ): Promise<MacPermissions>;
   /** PNG of the main display. */
   screenshot(options?: CallOptions): Promise<Uint8Array>;

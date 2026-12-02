@@ -11,6 +11,7 @@ import {
   type MacPermission,
   type MacPermissions,
   type MacSnapshot,
+  type RequestPermissionsOptions,
 } from "../native.js";
 
 export const PNG = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]);
@@ -25,6 +26,8 @@ export interface FakeOptions {
 export class FakeMacNative implements MacNativeBridge {
   readonly calls: Array<{ method: string; args: unknown[] }> = [];
   readonly prompts: MacPermission[][] = [];
+  /** `openSettings` of each prompt, in order. */
+  readonly openedSettings: boolean[] = [];
   state: MacPermissions;
   front: MacAppInfo | null;
   /** Next call of this method fails with this error. */
@@ -72,8 +75,12 @@ export class FakeMacNative implements MacNativeBridge {
     return this.record("permissions", [], options, () => ({ ...this.state }));
   }
 
-  requestPermissions(missing: readonly MacPermission[], options?: CallOptions) {
+  requestPermissions(
+    missing: readonly MacPermission[],
+    options?: RequestPermissionsOptions,
+  ) {
     this.prompts.push([...missing]);
+    this.openedSettings.push(options?.openSettings === true);
     return this.record("requestPermissions", [missing], options, () => {
       for (const p of missing)
         if (this.options.grantOnPrompt?.includes(p)) this.state[p] = true;

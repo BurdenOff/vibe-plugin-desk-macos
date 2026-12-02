@@ -114,13 +114,19 @@ export interface DeskMacosPluginOptions {
   createNative?: (onKill: (source: string) => void) => MacNativeBridge | null;
 }
 
-function defaultNative(
+/** The packaged helper app, or null when the package has none. */
+export function createDefaultNative(
   onKill: (source: string) => void,
+  onWarning: (message: string) => void,
+  root: string | null = ROOT,
 ): MacNativeBridge | null {
-  const path = helperPath();
+  const path = helperPath(root);
   return path
     ? createHelperBridge(spawnHelperApp(path), {
-        onEvent: (event) => onKill(event.source),
+        onEvent: (event) => {
+          if (event.event === "kill") onKill(event.source);
+          else onWarning(event.message);
+        },
       })
     : null;
 }
@@ -159,7 +165,11 @@ export function createDeskMacosPlugin(
         log.warn(`Stop Steward pressed on this Mac (${source})`);
         kill.kill(`macos-${source}`);
       };
-      const native = (options.createNative ?? defaultNative)(onKill);
+      const native = options.createNative
+        ? options.createNative(onKill)
+        : createDefaultNative(onKill, (message) =>
+            log.warn(`macOS desk helper: ${message}`),
+          );
       if (!native) {
         log.error(
           `the macOS desk helper (bin/${HELPER_APP_NAME}) is missing from the package`,
@@ -228,4 +238,5 @@ export {
   MacNativeError,
   type MacPermission,
   type MacPermissions,
+  type RequestPermissionsOptions,
 } from "./native.js";

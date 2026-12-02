@@ -79,8 +79,11 @@ function hello(token: string, pid = 4242, protocol = 1): string {
   return JSON.stringify({ hello: { token, pid, protocol } });
 }
 
-/** A launcher that records each launch and hands back its arguments. */
-function recordingLauncher(exitCode = 0, stderr = "") {
+/**
+ * A launcher that records each launch and hands back its arguments. Without
+ * an exit code it never exits, like `open -W` while the helper runs.
+ */
+function recordingLauncher(exitCode?: number, stderr = "") {
   const launches: Array<{ app: string; args: string[] }> = [];
   let resolveLaunched!: (args: string[]) => void;
   const launched = new Promise<string[]>((resolve) => {
@@ -90,7 +93,10 @@ function recordingLauncher(exitCode = 0, stderr = "") {
     launches.push({ app, args });
     resolveLaunched(args);
     return {
-      exitCode: Promise.resolve(exitCode),
+      exitCode:
+        exitCode === undefined
+          ? new Promise<number>(() => {})
+          : Promise.resolve(exitCode),
       stderr: Promise.resolve(stderr),
     };
   };
@@ -198,7 +204,7 @@ describe("spawnHelperApp", () => {
       helloTimeoutMs: 30,
     })();
     expect(await proc.exited).toBe(
-      "the macOS desk helper did not start within 0 s",
+      "the macOS desk helper did not start within 1 s",
     );
   });
 
@@ -216,7 +222,7 @@ describe("spawnHelperApp", () => {
     );
   });
 
-  it("reports a failed launch without stderr, and ignores a clean launcher exit", async () => {
+  it("reports a failed launch without stderr, and a helper that quit before it connected", async () => {
     const failed = spawnHelperApp("/Apps/Helper.app", {
       launch: recordingLauncher(2).launch,
       tempDir: scratch,
@@ -225,14 +231,44 @@ describe("spawnHelperApp", () => {
       "macOS could not open the desk helper (exit 2)",
     );
 
-    const clean = spawnHelperApp("/Apps/Helper.app", {
+    // `open -W` exits 0 when the helper quits: before the hello, the helper
+    // never started (for example it crashed at once).
+    const quit = spawnHelperApp("/Apps/Helper.app", {
       launch: recordingLauncher(0).launch,
       tempDir: scratch,
-      helloTimeoutMs: 30,
     })();
-    // `open` exits 0 as soon as LaunchServices has the request; only the
-    // missing hello ends this one.
-    expect(await clean.exited).toContain("did not start");
+    expect(await quit.exited).toBe(
+      "the macOS desk helper quit before it connected",
+    );
+  });
+
+  it("ignores the launcher once the helper is connected", async () => {
+    let exit!: (code: number) => void;
+    let resolveArgs!: (args: string[]) => void;
+    const launched = new Promise<string[]>((r) => {
+      resolveArgs = r;
+    });
+    const proc = spawnHelperApp("/Apps/Helper.app", {
+      launch: (_app, args) => {
+        resolveArgs(args);
+        return {
+          exitCode: new Promise<number>((r) => {
+            exit = r;
+          }),
+          stderr: Promise.resolve(""),
+        };
+      },
+      tempDir: scratch,
+    })();
+    const args = await launched;
+    const helper = await connectHelper(arg(args, "--socket"));
+    helper.send(hello(arg(args, "--token")));
+    await proc.connected;
+    exit(0);
+    proc.write("ping\n");
+    await waitFor(() => helper.received.length === 1);
+    helper.close();
+    expect(await proc.exited).toBe("the macOS desk helper exited");
   });
 
   it("refuses a socket path macOS cannot bind", async () => {
@@ -281,7 +317,7 @@ describe("spawnHelperApp", () => {
     expect(await proc.exited).toContain("did not start");
   });
 
-  it("stops the helper process when killed after it connected", async () => {
+  it("stops the helper by closing its connection, never by signalling a pid", async () => {
     const sleeper = Bun.spawn(["sleep", "30"], {
       stdin: "ignore",
       stdout: "ignore",
@@ -294,14 +330,27 @@ describe("spawnHelperApp", () => {
         tempDir: scratch,
       })();
       const args = await launched;
-      const helper = await connectHelper(arg(args, "--socket"));
-      helper.send(hello(arg(args, "--token"), sleeper.pid));
+      let closed = false;
+      const splitter = new LineSplitter(1024);
+      const received: string[] = [];
+      const socket = await Bun.connect({
+        unix: arg(args, "--socket"),
+        socket: {
+          data: (_s, chunk) => void received.push(...splitter.push(chunk)),
+          close: () => {
+            closed = true;
+          },
+        },
+      });
+      // The hello names another process: it must survive the stop.
+      socket.write(`${hello(arg(args, "--token"), sleeper.pid)}\n`);
       proc.write("ping\n");
-      await waitFor(() => helper.received.length === 1);
+      await waitFor(() => received.length === 1);
       proc.kill();
       expect(await proc.exited).toBe("the macOS desk helper was stopped");
-      await sleeper.exited;
-      expect(sleeper.signalCode).toBe("SIGTERM");
+      await waitFor(() => closed);
+      expect(sleeper.killed).toBe(false);
+      expect(sleeper.exitCode).toBeNull();
       // A second kill is harmless.
       proc.kill();
     } finally {
@@ -335,7 +384,7 @@ describe("launchServicesLauncher", () => {
     expect(await run.exitCode).toBe(3);
     expect((await run.stderr).trim()).toBe("opened");
     expect(await Bun.file(out).text()).toBe(
-      "-n\n-g\n/Apps/My Helper.app\n--args\n--socket\n/s\n",
+      "-W\n-n\n-g\n/Apps/My Helper.app\n--args\n--socket\n/s\n",
     );
   });
 });

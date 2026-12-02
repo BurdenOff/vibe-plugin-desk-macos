@@ -68,6 +68,8 @@ describe("macOS permissions", () => {
     clock += 1;
     await act(b, { type: "key", keys: ["a"] });
     expect(native.prompts).toEqual([["accessibility"], ["accessibility"]]);
+    // The second time macOS shows no alert of its own: open the pane.
+    expect(native.openedSettings).toEqual([false, true]);
   });
 
   it("explains a stale grant left by an updated helper", () => {

@@ -6,8 +6,11 @@
  * would treat the agent's `bun` as the responsible process: the Accessibility
  * entry would read `bun` (and granting it would hand every Bun script control
  * of the Mac), and Screen Recording would get no entry at all. So the plugin
- * asks LaunchServices to open the bundle (`open -n -g`). The helper is then
- * its own responsible process and the entries name the helper.
+ * asks LaunchServices to open the bundle (`open -W -n -g`). The helper is then
+ * its own responsible process and the entries name the helper. `-W` keeps
+ * `open` running until that helper quits, so a helper that dies before it
+ * connects (a broken signature, or a copy Gatekeeper refuses) is noticed at
+ * once instead of at the hello timeout.
  *
  * A LaunchServices launch has no stdin/stdout pipes, so the two talk over a
  * Unix socket instead:
@@ -21,7 +24,9 @@
  *      protocol of `native.ts` over the connection.
  *
  * Only the person's own account can reach the directory, and a connection
- * without the token is closed. The helper exits when the connection closes.
+ * without the token is closed. The helper exits when the connection closes,
+ * which is how the plugin stops it: the plugin never signals a pid, because
+ * the pid the helper reports could belong to another process by then.
  */
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import { chmodSync, existsSync, mkdtempSync, rmSync, statSync } from "node:fs";
@@ -57,7 +62,7 @@ export interface LaunchedApp {
 export type LaunchApp = (appPath: string, args: string[]) => LaunchedApp;
 
 export interface HelperLaunchOptions {
-  /** Defaults to LaunchServices through `/usr/bin/open -n -g`. */
+  /** Defaults to LaunchServices through `/usr/bin/open -W -n -g`. */
   launch?: LaunchApp;
   /** Parent of the private socket directory. Defaults to the OS temp dir. */
   tempDir?: string;
@@ -66,17 +71,16 @@ export interface HelperLaunchOptions {
 }
 
 /**
- * A {@link LaunchApp} that runs `<opener> -n -g <app> --args ...`: with the
- * default `/usr/bin/open`, LaunchServices opens a new instance of the bundle
- * in the background.
+ * A {@link LaunchApp} that runs `<opener> -W -n -g <app> --args ...`: with
+ * the default `/usr/bin/open`, LaunchServices opens a new instance of the
+ * bundle in the background, and `open` exits when that instance quits.
  */
 export function launchServicesLauncher(opener = "/usr/bin/open"): LaunchApp {
   return (appPath, args) => {
-    const child = Bun.spawn([opener, "-n", "-g", appPath, "--args", ...args], {
-      stdin: "ignore",
-      stdout: "ignore",
-      stderr: "pipe",
-    });
+    const child = Bun.spawn(
+      [opener, "-W", "-n", "-g", appPath, "--args", ...args],
+      { stdin: "ignore", stdout: "ignore", stderr: "pipe" },
+    );
     return {
       exitCode: child.exited,
       stderr: new Response(child.stderr).text(),
@@ -236,7 +240,10 @@ export function spawnHelperApp(
     let dir: string | null = null;
     let server: ReturnType<typeof Bun.listen<Connection>> | null = null;
     let peer: Bun.Socket<Connection> | null = null;
-    let pid: number | null = null;
+    let resolveConnected!: () => void;
+    const connected = new Promise<void>((resolve) => {
+      resolveConnected = resolve;
+    });
     let helloTimer: ReturnType<typeof setTimeout> | null = null;
     // Bytes waiting for the connection (before the hello, or on backpressure).
     let outbox = Buffer.alloc(0);
@@ -268,14 +275,14 @@ export function spawnHelperApp(
       }
     };
 
-    const accept = (socket: Bun.Socket<Connection>, hello: Hello) => {
+    const accept = (socket: Bun.Socket<Connection>) => {
       socket.data.accepted = true;
       peer = socket;
-      pid = hello.pid;
       if (helloTimer) clearTimeout(helloTimer);
       helloTimer = null;
       // One helper per launch: nobody else may connect now.
       cleanup();
+      resolveConnected();
       flush();
     };
 
@@ -302,7 +309,7 @@ export function spawnHelperApp(
           socket.end();
           return;
         }
-        accept(socket, hello);
+        accept(socket);
       }
     };
 
@@ -336,16 +343,21 @@ export function spawnHelperApp(
       helloTimer = setTimeout(
         () =>
           finish(
-            `the macOS desk helper did not start within ${Math.round(helloTimeoutMs / 1000)} s`,
+            `the macOS desk helper did not start within ${Math.ceil(helloTimeoutMs / 1000)} s`,
           ),
         helloTimeoutMs,
       );
       const launched = launch(appPath, ["--socket", path, "--token", token]);
+      // `open -W` exits when the helper quits. Before the hello that means
+      // the helper never started; after it, the socket close says the rest.
       void launched.exitCode.then(async (code) => {
-        if (code === 0 || peer || finished) return;
+        if (peer || finished) return;
         const detail = (await launched.stderr.catch(() => "")).trim();
+        if (peer || finished) return;
         finish(
-          `macOS could not open the desk helper (exit ${code})${detail ? `: ${detail.slice(0, 500)}` : ""}`,
+          code === 0
+            ? "the macOS desk helper quit before it connected"
+            : `macOS could not open the desk helper (exit ${code})${detail ? `: ${detail.slice(0, 500)}` : ""}`,
         );
       });
     } catch (err) {
@@ -362,19 +374,11 @@ export function spawnHelperApp(
       },
       lines,
       kill() {
-        const helperPid = pid;
-        const connected = peer !== null;
+        // Closing the connection is the stop signal: the helper exits on it.
         finish("the macOS desk helper was stopped");
-        // The helper exits when the connection closes; make sure of it.
-        if (connected && helperPid !== null) {
-          try {
-            process.kill(helperPid, "SIGTERM");
-          } catch {
-            // Already gone.
-          }
-        }
       },
       exited,
+      connected,
     };
   };
 }

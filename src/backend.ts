@@ -157,8 +157,14 @@ export class MacDeskBackend implements DeskBackend {
       return last === undefined || at - last >= this.repromptAfterMs;
     });
     if (toPrompt.length) {
+      // macOS shows its own alert only the first time an app asks; a repeat
+      // request opens System Settings at the pane instead.
+      const openSettings = toPrompt.some((p) => this.prompted.has(p));
       for (const p of toPrompt) this.prompted.set(p, at);
-      state = await this.native.requestPermissions(toPrompt, { signal });
+      state = await this.native.requestPermissions(toPrompt, {
+        signal,
+        openSettings,
+      });
       this.cached = { at: this.now(), value: state };
       missing = needed.filter((p) => !state[p]);
     }

@@ -281,6 +281,72 @@ describe("createHelperBridge", () => {
     await expect(b.permissions()).rejects.toThrow("keeps crashing");
   });
 
+  it("gives up after starts in a row that never connected, however slow", async () => {
+    let clock = 0;
+    let connects = false;
+    const procs: Array<ReturnType<typeof fakeProcess>> = [];
+    const b = createHelperBridge(
+      () => {
+        const f = fakeProcess(() => undefined);
+        procs.push(f);
+        // A transport that can tell whether the helper connected.
+        f.proc.connected = connects ? Promise.resolve() : new Promise(() => {});
+        return f.proc;
+      },
+      { now: () => clock },
+    );
+    // A connected helper that exits resets the count of failed starts.
+    connects = true;
+    const first = b.permissions();
+    await Bun.sleep(1);
+    procs.at(-1)!.crash();
+    await expect(first).rejects.toThrow("exited");
+    connects = false;
+    for (let i = 0; i < HELPER_LIMITS.maxCrashes; i++) {
+      const pending = b.permissions();
+      procs.at(-1)!.crash();
+      await expect(pending).rejects.toThrow("exited");
+      await Bun.sleep(1);
+      // Far apart: the crash window alone would never give up.
+      clock += HELPER_LIMITS.crashWindowMs * 2;
+    }
+    await expect(b.permissions()).rejects.toThrow(
+      "keeps crashing (last: the macOS desk helper exited)",
+    );
+    expect(procs).toHaveLength(HELPER_LIMITS.maxCrashes + 1);
+  });
+
+  it("passes openSettings with a permission request", async () => {
+    const f = fakeProcess(({ id }) =>
+      ok(id, { accessibility: false, screenRecording: false }),
+    );
+    const b = createHelperBridge(() => f.proc);
+    await b.requestPermissions(["accessibility"]);
+    await b.requestPermissions(["screenRecording"], { openSettings: true });
+    expect(f.written.map((w) => w.params)).toEqual([
+      { permissions: ["accessibility"], openSettings: false },
+      { permissions: ["screenRecording"], openSettings: true },
+    ]);
+    await b.close();
+  });
+
+  it("passes on helper warnings, shortened", async () => {
+    const events: unknown[] = [];
+    const f = fakeProcess(() => undefined);
+    const b = createHelperBridge(() => f.proc, {
+      onEvent: (e) => void events.push(e),
+    });
+    const pending = b.permissions();
+    f.push(JSON.stringify({ event: "warning", message: "x".repeat(900) }));
+    f.push(JSON.stringify({ event: "warning", message: 7 }));
+    f.push(JSON.stringify({ id: 1, ok: true, result: {} }));
+    await pending.catch(() => undefined);
+    expect(events).toEqual([
+      { event: "warning", message: "x".repeat(HELPER_LIMITS.maxWarningChars) },
+    ]);
+    await b.close();
+  });
+
   it("reports a helper it cannot write to", async () => {
     const f = fakeProcess(() => undefined);
     f.proc.write = () => {

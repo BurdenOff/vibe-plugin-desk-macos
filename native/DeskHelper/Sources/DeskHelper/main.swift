@@ -156,7 +156,12 @@ func permissionState() -> [String: Any] {
     ["accessibility": AXIsProcessTrusted(), "screenRecording": CGPreflightScreenCaptureAccess()]
 }
 
-func requestPermissions(_ names: [String]) -> [String: Any] {
+/// Ask macOS for the missing permissions. macOS shows its own alert only the
+/// first time an app asks, so the plugin sets `openSettings` on a repeat
+/// request and the helper then opens System Settings at the pane of the first
+/// permission still missing. The first request never opens the pane: the
+/// alert would open behind System Settings.
+func requestPermissions(_ names: [String], openSettings: Bool) -> [String: Any] {
     // The prompts are UI: ask for them on the main thread.
     DispatchQueue.main.sync {
         if names.contains("accessibility") && !AXIsProcessTrusted() {
@@ -167,10 +172,17 @@ func requestPermissions(_ names: [String]) -> [String: Any] {
             _ = CGRequestScreenCaptureAccess()
         }
     }
+    if openSettings {
+        if names.contains("accessibility") && !AXIsProcessTrusted() {
+            openSettingsPane("Privacy_Accessibility")
+        } else if names.contains("screenRecording") && !CGPreflightScreenCaptureAccess() {
+            openSettingsPane("Privacy_ScreenCapture")
+        }
+    }
     return permissionState()
 }
 
-func openSettings(_ anchor: String) {
+func openSettingsPane(_ anchor: String) {
     if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?\(anchor)") {
         DispatchQueue.main.async { NSWorkspace.shared.open(url) }
     }
@@ -504,7 +516,8 @@ func installKillHotkey() {
     let modifiers = UInt32(controlKey | optionKey | cmdKey)
     let status = RegisterEventHotKey(UInt32(kVK_ANSI_K), modifiers, id, GetApplicationEventTarget(), 0, &killHotKey)
     if handlerStatus != noErr || status != noErr {
-        FileHandle.standardError.write(Data("vibe-desk-macos-helper: the kill hotkey could not be registered (\(handlerStatus), \(status)); use Stop Steward in the menu bar\n".utf8))
+        // stderr goes nowhere under LaunchServices: tell the plugin, which logs it.
+        emit(["event": "warning", "message": "the kill hotkey Control-Option-Command-K could not be registered (\(handlerStatus), \(status)); use Stop Steward in the menu bar or `vibe desk kill`"])
     }
 }
 
@@ -524,7 +537,11 @@ func handle(_ id: Int, _ method: String, _ params: [String: Any]) {
         let result: Any?
         switch method {
         case "permissions": result = permissionState()
-        case "requestPermissions": result = requestPermissions((params["permissions"] as? [String]) ?? [])
+        case "requestPermissions":
+            result = requestPermissions(
+                (params["permissions"] as? [String]) ?? [],
+                openSettings: (params["openSettings"] as? Bool) ?? false
+            )
         case "screenshot": result = try screenshot()
         case "snapshot": result = try snapshot()
         case "click":

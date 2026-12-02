@@ -36,7 +36,7 @@ After Screen Recording is turned on, macOS offers "Quit & Reopen". Choosing it i
 
 An update of the helper needs the permissions again until the helper is signed with a Developer ID: macOS ties an ad-hoc signed app's grant to that exact build, and after an update System Settings still shows the old switch as on while macOS refuses the new build. Turning the switch off and on does not help. The person selects "VibeControls Desk Helper", removes it with the minus button, and allows it again on the next prompt. The failure message says so.
 
-The plugin prompts for a permission at most once every two minutes, so a Steward retrying in a loop cannot stack up alerts. Permission state is re-checked every five seconds, and a permission revoked mid-run is noticed on the next failing call.
+The plugin prompts for a permission at most once every two minutes, so a Steward retrying in a loop cannot stack up alerts. macOS shows its own alert only the first time; on a later prompt the helper opens System Settings at the right pane instead. Permission state is re-checked every five seconds, and a permission revoked mid-run is noticed on the next failing call.
 
 ## "Steward in control"
 
@@ -49,7 +49,7 @@ The menu bar item has "Stop Steward", and Control-Option-Command-K works from an
 - `src/backend.ts`: the `DeskBackend` (kind `macos`): permission checks, action dispatch, error mapping, safety hooks.
 - `src/native.ts`: the `MacNativeBridge` interface, everything the desk asks of macOS.
 - `src/helper-bridge.ts`: `MacNativeBridge` over the Swift helper, JSON lines with cancellation, timeouts and crash handling.
-- `src/helper-launch.ts`: starts the helper app through LaunchServices (`open -n -g`) and talks to it over a Unix socket in a private (0700) directory. The helper proves itself with a random token in its first line; any other connection is dropped, and the socket is removed as soon as the helper is connected.
+- `src/helper-launch.ts`: starts the helper app through LaunchServices (`open -W -n -g`) and talks to it over a Unix socket in a private (0700) directory. The helper proves itself with a random token in its first line; any other connection is dropped, and the socket is removed as soon as the helper is connected. Closing the connection stops the helper. A helper that never connects (one macOS refuses to open, or one that dies at once) counts as a failed start; after three in a row the desk stops trying until the agent restarts, and the error names the last reason.
 - `native/DeskHelper`: the Swift helper. `bun run build:helper` builds `bin/VibeControls Desk Helper.app` (universal) on a Mac.
 - `scripts/release-build.sh`: the release build command. The release job runs on a GitHub-hosted macOS runner, builds `dist/` and the helper app, checks both architectures, the code signature and the packed file list, and only then makes the plugin signature (BOFF-16561), so the signature covers the helper.
 

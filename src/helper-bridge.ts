@@ -5,7 +5,8 @@
  * (`helper-launch.ts`).
  *
  * The helper starts on the first call and is restarted after it exits. A
- * helper that keeps crashing (three exits within ten seconds) is not
+ * helper that keeps crashing (three exits within ten seconds, or three starts
+ * in a row that never connected) is not
  * restarted again until the plugin restarts, and every call fails with
  * HELPER_FAILED. A cancelled call is answered at once; the helper is told to
  * stop the work (`cancel`) and its late answer is ignored.
@@ -35,25 +36,42 @@ export interface HelperProcess {
    * the message of the calls that were waiting.
    */
   exited: Promise<unknown>;
+  /**
+   * Settles when the helper is connected, for transports that can tell. A
+   * helper that exits before this settles never started, which counts
+   * towards giving up however slowly it fails.
+   */
+  connected?: Promise<void>;
 }
 
 export type SpawnHelper = () => HelperProcess;
 
 /** Unsolicited lines from the helper (no `id`). */
-export type HelperEvent = { event: "kill"; source: "menu" | "hotkey" };
+export type HelperEvent =
+  | { event: "kill"; source: "menu" | "hotkey" }
+  /** Something the person should know, for example a dead kill hotkey. */
+  | { event: "warning"; message: string };
 
 export interface HelperBridgeOptions {
   now?: () => number;
-  /** The person pressed "Stop Steward" in the menu bar or the hotkey. */
+  /**
+   * The person pressed "Stop Steward" in the menu bar or the hotkey, or the
+   * helper reported a problem it cannot answer to a call.
+   */
   onEvent?: (event: HelperEvent) => void;
 }
 
 export const HELPER_LIMITS = {
   /** Longest wait for one helper call. The desk guard's timeout is shorter. */
   callTimeoutMs: 130_000,
-  /** Exits within {@link crashWindowMs} after which the helper is given up. */
+  /**
+   * Exits within {@link crashWindowMs}, or starts in a row that never
+   * connected, after which the helper is given up.
+   */
   maxCrashes: 3,
   crashWindowMs: 10_000,
+  /** The longest warning text passed on from the helper. */
+  maxWarningChars: 500,
 } as const;
 
 const ERROR_CODES: ReadonlySet<MacNativeErrorCode> = new Set([
@@ -155,6 +173,12 @@ function parseNode(value: unknown, depth: number): MacAxNode {
 }
 
 function parseEvent(msg: Json): HelperEvent | null {
+  if (msg["event"] === "warning" && typeof msg["message"] === "string") {
+    return {
+      event: "warning",
+      message: msg["message"].slice(0, HELPER_LIMITS.maxWarningChars),
+    };
+  }
   if (msg["event"] !== "kill") return null;
   return {
     event: "kill",
@@ -171,6 +195,8 @@ export function createHelperBridge(
   let nextId = 1;
   const pending = new Map<number, Pending>();
   const crashes: number[] = [];
+  let failedStarts = 0;
+  let lastExit = "";
   let givenUp = false;
   let closed = false;
 
@@ -208,11 +234,15 @@ export function createHelperBridge(
     if (givenUp) {
       throw new MacNativeError(
         "HELPER_FAILED",
-        "the macOS desk helper keeps crashing; restart the agent to try again",
+        `the macOS desk helper keeps crashing${lastExit ? ` (last: ${lastExit})` : ""}; restart the agent to try again`,
       );
     }
     const child = spawn();
     proc = child;
+    let didConnect = child.connected === undefined;
+    void child.connected?.then(() => {
+      didConnect = true;
+    });
     void (async () => {
       try {
         for await (const line of child.lines) onLine(line);
@@ -222,15 +252,21 @@ export function createHelperBridge(
     })();
     void child.exited.then((reason: unknown) => {
       if (proc === child) proc = null;
-      failAll(
-        new MacNativeError(
-          "HELPER_FAILED",
-          typeof reason === "string" && reason
-            ? reason
-            : "the macOS desk helper exited",
-        ),
-      );
+      lastExit =
+        typeof reason === "string" && reason
+          ? reason
+          : "the macOS desk helper exited";
+      failAll(new MacNativeError("HELPER_FAILED", lastExit));
       if (closed) return;
+      // A start that never connected (a helper macOS refuses to open, or one
+      // that dies at once) may fail slower than the crash window, so these
+      // are counted in a row instead.
+      if (!didConnect) {
+        failedStarts += 1;
+        if (failedStarts >= HELPER_LIMITS.maxCrashes) givenUp = true;
+      } else {
+        failedStarts = 0;
+      }
       const t = now();
       crashes.push(t);
       while (crashes.length && t - crashes[0]! > HELPER_LIMITS.crashWindowMs)
@@ -323,7 +359,10 @@ export function createHelperBridge(
       return parsePermissions(
         await call(
           "requestPermissions",
-          { permissions: [...missing] },
+          {
+            permissions: [...missing],
+            openSettings: options?.openSettings === true,
+          },
           options,
         ),
       );
