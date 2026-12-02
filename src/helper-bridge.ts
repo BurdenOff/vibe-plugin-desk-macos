@@ -197,6 +197,14 @@ export function createHelperBridge(
   const crashes: number[] = [];
   let failedStarts = 0;
   let lastExit = "";
+  let starts = 0;
+  let replayIndicator = false;
+  // The indicator the desk last asked for: a restarted helper shows it again,
+  // so a Steward never keeps control of the Mac without it.
+  let indicator: MacIndicatorState | null = null;
+  // Helpers stopped on purpose to start a fresh one: their exit is no crash
+  // and fails no call (the calls in flight belong to the new helper).
+  const retired = new WeakSet<HelperProcess>();
   let givenUp = false;
   let closed = false;
 
@@ -239,6 +247,8 @@ export function createHelperBridge(
     }
     const child = spawn();
     proc = child;
+    starts += 1;
+    replayIndicator = starts > 1 && indicator !== null;
     let didConnect = child.connected === undefined;
     void child.connected?.then(() => {
       didConnect = true;
@@ -252,6 +262,7 @@ export function createHelperBridge(
     })();
     void child.exited.then((reason: unknown) => {
       if (proc === child) proc = null;
+      if (retired.has(child)) return;
       lastExit =
         typeof reason === "string" && reason
           ? reason
@@ -295,6 +306,11 @@ export function createHelperBridge(
       child = start();
     } catch (err) {
       return Promise.reject(err);
+    }
+    if (replayIndicator && method !== "indicator") {
+      // Sent before this call, so the indicator is back before any action.
+      replayIndicator = false;
+      void call("indicator", { state: indicator }).catch(() => undefined);
     }
     const id = nextId++;
     return new Promise<unknown>((resolve, reject) => {
@@ -356,16 +372,30 @@ export function createHelperBridge(
       return parsePermissions(await call("permissions", {}, options));
     },
     async requestPermissions(missing: readonly MacPermission[], options) {
-      return parsePermissions(
-        await call(
-          "requestPermissions",
-          {
-            permissions: [...missing],
-            openSettings: options?.openSettings === true,
-          },
-          options,
-        ),
-      );
+      const ask = async (openSettings: boolean) =>
+        parsePermissions(
+          await call(
+            "requestPermissions",
+            { permissions: [...missing], openSettings },
+            options,
+          ),
+        );
+      const state = await ask(options?.openSettings === true);
+      if (options?.openSettings !== true || missing.every((p) => state[p]))
+        return state;
+      // A repeat request that still finds a permission off. macOS lists an
+      // app in a privacy pane only from the first request of a process: after
+      // the person removed a stale entry (an updated ad-hoc signed helper),
+      // the same helper process can never bring it back. A fresh helper asks
+      // again, so the entry is there to turn on in the pane just opened.
+      // Only while nothing else is in flight: a retired helper fails no call,
+      // so a call still waiting on it would hang until its timeout.
+      const child = pending.size === 0 ? proc : null;
+      if (!child) return state;
+      retired.add(child);
+      proc = null;
+      child.kill();
+      return ask(false);
     },
     async screenshot(options) {
       const result = await call("screenshot", {}, options);
@@ -412,8 +442,10 @@ export function createHelperBridge(
     async activeApp(options) {
       return parseApp((await call("activeApp", {}, options)) ?? null);
     },
-    showIndicator: (state: MacIndicatorState | null) =>
-      none(call("indicator", { state })),
+    showIndicator: (state: MacIndicatorState | null) => {
+      indicator = state;
+      return none(call("indicator", { state }));
+    },
     async close() {
       if (closed) return;
       closed = true;
