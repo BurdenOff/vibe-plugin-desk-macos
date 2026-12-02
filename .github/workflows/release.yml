@@ -29,6 +29,15 @@
 # templates/plugin/release.yml in ci-workflows still sets auth-mode token:
 # when re-vendoring, keep the oidc changes in this file.
 #
+# Repository-owned change (BOFF-17995, kept on purpose; ci-workflows README:
+# "the two caller files are repository-owned"): the publish job's build runs on
+# `runs-on: macos-15` with `build-command: bash scripts/release-build.sh`, which
+# builds and checks the Swift helper app before the plugin signature. When
+# re-vendoring, keep these two inputs. src/__tests__/release-contract.test.ts
+# checks them in `boff sanity` (this release's verify command and the PR check),
+# so a release whose caller lost them fails before it publishes a package
+# without the helper.
+#
 # Vendored with scripts/vendor.ts together with plugin/pr-check.yml.
 name: Release
 
