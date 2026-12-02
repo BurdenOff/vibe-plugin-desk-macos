@@ -36,11 +36,11 @@ After Screen Recording is turned on, macOS offers "Quit & Reopen". Choosing it i
 
 An update of the helper needs the permissions again until the helper is signed with a Developer ID: macOS ties an ad-hoc signed app's grant to that exact build, and after an update System Settings still shows the old switch as on while macOS refuses the new build. Turning the switch off and on does not help. The person selects "VibeControls Desk Helper", removes it with the minus button, and allows it again on the next prompt. The failure message says so.
 
-The plugin prompts for a permission at most once every two minutes, so a Steward retrying in a loop cannot stack up alerts. macOS shows its own alert only the first time; on a later prompt the helper opens System Settings at the right pane instead. Permission state is re-checked every five seconds, and a permission revoked mid-run is noticed on the next failing call.
+The plugin prompts for a permission at most once every two minutes, so a Steward retrying in a loop cannot stack up alerts. macOS shows its own alert only the first time; on a later prompt the helper opens System Settings at the right pane instead. macOS also adds an app to a privacy list only from the first request of a process, so when a later prompt still finds the permission off (for example after the person removed a stale entry), the desk starts a fresh helper, which puts "VibeControls Desk Helper" back in the pane to turn on. Permission state is re-checked every five seconds, and a permission revoked mid-run is noticed on the next failing call.
 
 ## "Steward in control"
 
-While a Steward holds the desk the helper shows a menu bar item ("● Steward <name> in control") and an orange border around every screen. The desk meta turns it on and off through the `showIndicator` hook; the app allow list reads the app in front through the `activeApp` hook.
+While a Steward holds the desk the helper shows a menu bar item ("● Steward <name> in control") and an orange border around every screen. If the helper restarts while a Steward holds the desk, the indicator is shown again before any other call. The desk meta turns it on and off through the `showIndicator` hook; the app allow list reads the app in front through the `activeApp` hook.
 
 The menu bar item has "Stop Steward", and Control-Option-Command-K works from anywhere. The hotkey is a Carbon hot key, which needs no permission, so it works before and after Accessibility is turned on without restarting anything. Both press the desk meta's kill switch (its `desk`/`kill` service): every action in flight is aborted and every approval withdrawn. `vibe desk resume` releases it.
 

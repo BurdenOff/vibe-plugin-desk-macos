@@ -317,6 +317,23 @@ func focusWindow(_ name: String, _ title: String?) throws -> AXUIElement {
 
 let source = CGEventSource(stateID: .hidSystemState)
 
+/// Post an event with exactly the modifier flags given. An event made from
+/// `source` otherwise inherits the modifiers of the last event this helper
+/// posted: after Command-A, typed text arrived as Command-shortcuts and no
+/// text appeared (seen on a real Mac, BOFF-17995).
+func post(_ event: CGEvent?, flags: CGEventFlags = []) {
+    guard let event else { return }
+    event.flags = flags
+    event.post(tap: .cghidEventTap)
+}
+
+/// Tell the system no modifier is held any more, after a key combination.
+func releaseModifiers() {
+    guard let event = CGEvent(source: source) else { return }
+    event.type = .flagsChanged
+    post(event)
+}
+
 func click(_ target: [String: Any], button: String, count: Int) throws {
     try requireAccessibility()
     let (point, element) = try resolve(target)
@@ -331,7 +348,7 @@ func click(_ target: [String: Any], button: String, count: Int) throws {
         for type in [down, up] {
             let event = CGEvent(mouseEventSource: source, mouseType: type, mouseCursorPosition: point, mouseButton: mouseButton)
             event?.setIntegerValueField(.mouseEventClickState, value: Int64(clickState))
-            event?.post(tap: .cghidEventTap)
+            post(event)
         }
     }
 }
@@ -353,7 +370,7 @@ func typeText(_ text: String, target: [String: Any]?) throws {
         for keyDown in [true, false] {
             let event = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: keyDown)
             event?.keyboardSetUnicodeString(stringLength: chunk.count, unicodeString: chunk)
-            event?.post(tap: .cghidEventTap)
+            post(event)
         }
         index += 20
     }
@@ -388,19 +405,19 @@ func pressKeys(_ keys: [String]) throws {
     for code in codes {
         for keyDown in [true, false] {
             let event = CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: keyDown)
-            event?.flags = flags
-            event?.post(tap: .cghidEventTap)
+            post(event, flags: flags)
         }
     }
+    if !flags.isEmpty { releaseModifiers() }
 }
 
 func scroll(_ target: [String: Any]?, dx: Int32, dy: Int32) throws {
     try requireAccessibility()
     if let target {
         let (point, _) = try resolve(target)
-        CGEvent(mouseEventSource: source, mouseType: .mouseMoved, mouseCursorPosition: point, mouseButton: .left)?.post(tap: .cghidEventTap)
+        post(CGEvent(mouseEventSource: source, mouseType: .mouseMoved, mouseCursorPosition: point, mouseButton: .left))
     }
-    CGEvent(scrollWheelEvent2Source: source, units: .pixel, wheelCount: 2, wheel1: -dy, wheel2: -dx, wheel3: 0)?.post(tap: .cghidEventTap)
+    post(CGEvent(scrollWheelEvent2Source: source, units: .pixel, wheelCount: 2, wheel1: -dy, wheel2: -dx, wheel3: 0))
 }
 
 // MARK: - Screenshot

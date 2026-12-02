@@ -317,8 +317,9 @@ describe("createHelperBridge", () => {
   });
 
   it("passes openSettings with a permission request", async () => {
+    // Granted, so the repeat request needs no fresh helper.
     const f = fakeProcess(({ id }) =>
-      ok(id, { accessibility: false, screenRecording: false }),
+      ok(id, { accessibility: true, screenRecording: true }),
     );
     const b = createHelperBridge(() => f.proc);
     await b.requestPermissions(["accessibility"]);
@@ -327,6 +328,74 @@ describe("createHelperBridge", () => {
       { permissions: ["accessibility"], openSettings: false },
       { permissions: ["screenRecording"], openSettings: true },
     ]);
+    await b.close();
+  });
+
+  it("asks a fresh helper when a repeat request still finds a permission off", async () => {
+    const procs: Array<ReturnType<typeof fakeProcess>> = [];
+    let granted = false;
+    const b = createHelperBridge(() => {
+      const f = fakeProcess(({ id }) =>
+        ok(id, { accessibility: granted, screenRecording: false }),
+      );
+      procs.push(f);
+      return f.proc;
+    });
+    // A first request never restarts the helper.
+    await b.requestPermissions(["accessibility"]);
+    expect(procs).toHaveLength(1);
+    // A repeat request that leaves the permission off: a new helper asks again
+    // (without opening System Settings twice), and the old one exits quietly.
+    const state = await b.requestPermissions(["accessibility"], {
+      openSettings: true,
+    });
+    expect(state.accessibility).toBe(false);
+    expect(procs).toHaveLength(2);
+    expect(procs[0]!.written.at(-1)?.params).toEqual({
+      permissions: ["accessibility"],
+      openSettings: true,
+    });
+    expect(procs[1]!.written.map((w) => w.params)).toEqual([
+      { permissions: ["accessibility"], openSettings: false },
+    ]);
+    // The retired helper's exit is no crash and fails nothing.
+    await Bun.sleep(1);
+    expect(await b.permissions()).toBeDefined();
+    expect(procs).toHaveLength(2);
+    // Granted on the repeat request: no restart.
+    granted = true;
+    await b.requestPermissions(["accessibility"], { openSettings: true });
+    expect(procs).toHaveLength(2);
+    await b.close();
+  });
+
+  it("shows the indicator again on a restarted helper", async () => {
+    const procs: Array<ReturnType<typeof fakeProcess>> = [];
+    const b = createHelperBridge(() => {
+      const f = fakeProcess(({ id, method }) =>
+        method === "permissions"
+          ? ok(id, { accessibility: true, screenRecording: true })
+          : ok(id, null),
+      );
+      procs.push(f);
+      return f.proc;
+    });
+    const state = { stewardName: "Ada", since: "2026-12-02T00:00:00Z" };
+    await b.showIndicator(state);
+    procs[0]!.crash();
+    await Bun.sleep(1);
+    await b.permissions();
+    expect(procs[1]!.written.map((w) => w.method)).toEqual([
+      "indicator",
+      "permissions",
+    ]);
+    expect(procs[1]!.written[0]!.params).toEqual({ state });
+    // Once the Steward is gone, a restart shows nothing.
+    await b.showIndicator(null);
+    procs[1]!.crash();
+    await Bun.sleep(1);
+    await b.permissions();
+    expect(procs[2]!.written.map((w) => w.method)).toEqual(["permissions"]);
     await b.close();
   });
 
