@@ -388,12 +388,13 @@ export function createHelperBridge(
       // the person removed a stale entry (an updated ad-hoc signed helper),
       // the same helper process can never bring it back. A fresh helper asks
       // again, so the entry is there to turn on in the pane just opened.
-      const child = proc;
-      if (child) {
-        retired.add(child);
-        proc = null;
-        child.kill();
-      }
+      // Only while nothing else is in flight: a retired helper fails no call,
+      // so a call still waiting on it would hang until its timeout.
+      const child = pending.size === 0 ? proc : null;
+      if (!child) return state;
+      retired.add(child);
+      proc = null;
+      child.kill();
       return ask(false);
     },
     async screenshot(options) {

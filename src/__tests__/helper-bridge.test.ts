@@ -362,10 +362,29 @@ describe("createHelperBridge", () => {
     await Bun.sleep(1);
     expect(await b.permissions()).toBeDefined();
     expect(procs).toHaveLength(2);
-    // Granted on the repeat request: no restart.
-    granted = true;
+    // Another call in flight: no restart, so that call cannot hang.
+    procs[1]!.proc.write = (line) => {
+      const req = JSON.parse(line) as { id: number; method: string };
+      procs[1]!.written.push({ ...req, params: {} });
+      if (req.method === "requestPermissions")
+        queueMicrotask(() =>
+          procs[1]!.push(
+            JSON.stringify(
+              ok(req.id, { accessibility: false, screenRecording: false }),
+            ),
+          ),
+        );
+    };
+    const slow = b.snapshot();
     await b.requestPermissions(["accessibility"], { openSettings: true });
     expect(procs).toHaveLength(2);
+    procs[1]!.crash();
+    await expect(slow).rejects.toThrow("exited");
+    // Granted on the repeat request: the helper started after that crash
+    // stays.
+    granted = true;
+    await b.requestPermissions(["accessibility"], { openSettings: true });
+    expect(procs).toHaveLength(3);
     await b.close();
   });
 
