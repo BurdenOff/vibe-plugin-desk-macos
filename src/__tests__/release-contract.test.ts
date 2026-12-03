@@ -138,7 +138,7 @@ describe("release contract for the helper app", () => {
     }
     expect(run).toContain("exit 1");
     // The gate never echoes a secret value, only names.
-    expect(run).not.toMatch(/echo[^\n]*\$\{?(APPLE_|MAC_|APP_STORE_|name\})/);
+    expect(run).not.toMatch(/echo[^\n]*\$\{?!?(APPLE_|MAC_|APP_STORE_|name\b)/);
   });
 
   it("the notarisation gate names the empty organisation secrets, never a value (BOFF-18070)", () => {
