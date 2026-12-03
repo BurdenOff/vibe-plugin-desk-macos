@@ -1,4 +1,4 @@
-# vendored from algoshred/ci-workflows@4fc1989f38a2f4c8b27a21cc713fedcbfc9f50a2 # v2026.1201.2
+# vendored from algoshred/ci-workflows@cfa7916d0749dd04404ca84c1941e57fa7a28b5f # v2026.1203.1
 # source: templates/plugin/release.yml, adapted for npm trusted publishing (BOFF-17508; see below).
 # Release caller for a public vibe plugin (plan sections 8.3 and 10.7).
 #
@@ -37,6 +37,17 @@
 # checks them in `boff sanity` (this release's verify command and the PR check),
 # so a release whose caller lost them fails before it publishes a package
 # without the helper.
+#
+# Repository-owned change (BOFF-18070, kept on purpose): Developer ID signing
+# and notarisation of the helper. The publish job passes `macos-notarise` from
+# the repository variable MACOS_NOTARISE and the five APPLE_* organisation
+# secrets (visible to this repository only) to the reusable workflow, which
+# hands them to scripts/release-build.sh's environment only, never to the
+# plugin signature, pack or publish steps. With MACOS_NOTARISE=true the
+# release signs with Developer ID, notarises, staples and checks Gatekeeper
+# (scripts/macos-notarise.sh) or fails; it never falls back to an ad-hoc
+# signature. When re-vendoring, keep these lines too
+# (src/__tests__/release-contract.test.ts checks them).
 #
 # Vendored with scripts/vendor.ts together with plugin/pr-check.yml.
 name: Release
@@ -98,8 +109,18 @@ jobs:
       # VIBE_PLUGIN_SIGNING_KEY_ID and the secret VIBE_PLUGIN_SIGNING_KEY.
       # Without the variable the release is not signed, as before.
       signing-key-id: ${{ vars.VIBE_PLUGIN_SIGNING_KEY_ID || '' }}
+      # Developer ID signing and notarisation of the helper (BOFF-18070):
+      # on only when the repository variable MACOS_NOTARISE is 'true'.
+      macos-notarise: ${{ vars.MACOS_NOTARISE == 'true' }}
     secrets:
       PLUGIN_SIGNING_KEY: ${{ secrets.VIBE_PLUGIN_SIGNING_KEY }}
+      # Organisation secrets, visible to this repository only. The reusable
+      # workflow passes them to the build command alone.
+      APPLE_DEVELOPER_ID_P12: ${{ secrets.APPLE_DEVELOPER_ID_P12 }}
+      APPLE_DEVELOPER_ID_PASSWORD: ${{ secrets.APPLE_DEVELOPER_ID_PASSWORD }}
+      APPLE_NOTARY_KEY: ${{ secrets.APPLE_NOTARY_KEY }}
+      APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+      APPLE_NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
 
   finalize:
     needs: publish

@@ -1,4 +1,4 @@
-# vendored from algoshred/ci-workflows@8c122aab48d563baea1e6be0e42c71ddfa26a614 # v2026.1202.1
+# vendored from algoshred/ci-workflows@cfa7916d0749dd04404ca84c1941e57fa7a28b5f # v2026.1203.1
 # source: .github/workflows/node-lib-release.yml. Do not edit: regenerate with scripts/vendor.ts in algoshred/ci-workflows.
 # Moved from algoshred/dev .github/workflows/node-lib-release.yml (BOFF-10675, plan section 8).
 # Behaviour is unchanged; the dev copy stays for its existing callers. Added:
@@ -47,6 +47,17 @@
 #     its first publish by hand before a trusted publisher can be added.
 #   token: the NPM_TOKEN secret (for example the public vibe-plugin-* repos and
 #     their NPMJS_VIBECONTROLS_TOKEN), in the same hosted job.
+#
+# Apple code signing and notarisation (BOFF-18070): a package that ships a
+# macOS app bundle (for example @vibecontrols/vibe-plugin-desk-macos) passes
+# the optional APPLE_* secrets below and sets `macos-notarise: true`. They are
+# handed to the build command's environment only (as APPLE_* plus
+# MACOS_NOTARISE=true|false), never to the sign, pack or publish steps, and the
+# publish job never sees them. The build command signs, notarises and staples
+# the bundle; the plugin signature is made after it, so it covers the stapled
+# bundle. With `macos-notarise: true` the run fails before the build when any
+# of the five secrets is missing, so a release never falls back to an ad-hoc
+# signature by accident.
 #
 # Provenance: `npm publish --provenance` is only accepted for PUBLIC source
 # repositories; npm rejects it for private ones. The `provenance` input applies
@@ -138,6 +149,11 @@ on:
         required: false
         type: string
         default: ""
+      macos-notarise:
+        description: "Sign the macOS app bundle with the Developer ID certificate and notarise it in the build command (BOFF-18070). Needs the five APPLE_* secrets and a macOS runner. Exported to the build command as MACOS_NOTARISE=true|false."
+        required: false
+        type: boolean
+        default: false
     secrets:
       NPM_TOKEN:
         description: "npm token with publish rights on the package scope. Only for auth-mode token; also the install fallback."
@@ -147,6 +163,21 @@ on:
         required: false
       PLUGIN_SIGNING_KEY:
         description: "Ed25519 private key (PKCS#8 PEM) that signs a VibeControls plugin. Required when signing-key-id is set."
+        required: false
+      APPLE_DEVELOPER_ID_P12:
+        description: "Base64 of the Developer ID Application certificate and private key (.p12). Build command only; required when macos-notarise is true."
+        required: false
+      APPLE_DEVELOPER_ID_PASSWORD:
+        description: "Export password of APPLE_DEVELOPER_ID_P12. Build command only; required when macos-notarise is true."
+        required: false
+      APPLE_NOTARY_KEY:
+        description: "Base64 of the App Store Connect team API key (.p8) used by notarytool. Build command only; required when macos-notarise is true."
+        required: false
+      APPLE_NOTARY_KEY_ID:
+        description: "Key ID of APPLE_NOTARY_KEY. Build command only; required when macos-notarise is true."
+        required: false
+      APPLE_NOTARY_ISSUER_ID:
+        description: "Issuer ID (UUID) of APPLE_NOTARY_KEY. Build command only; required when macos-notarise is true."
         required: false
     outputs:
       version:
@@ -327,10 +358,43 @@ jobs:
         working-directory: ${{ inputs.working-directory }}
         run: npm version "$RELEASE_VERSION" --no-git-tag-version --allow-same-version
 
+      # Fails before the build, so a notarised release never degrades to an
+      # ad-hoc signature because a secret is missing (BOFF-18070). Prints only
+      # the names of missing secrets, never a value.
+      - name: Check the Apple notarisation secrets
+        if: inputs.macos-notarise
+        env:
+          APPLE_DEVELOPER_ID_P12: ${{ secrets.APPLE_DEVELOPER_ID_P12 }}
+          APPLE_DEVELOPER_ID_PASSWORD: ${{ secrets.APPLE_DEVELOPER_ID_PASSWORD }}
+          APPLE_NOTARY_KEY: ${{ secrets.APPLE_NOTARY_KEY }}
+          APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          APPLE_NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
+        run: |
+          missing=()
+          for name in APPLE_DEVELOPER_ID_P12 APPLE_DEVELOPER_ID_PASSWORD APPLE_NOTARY_KEY APPLE_NOTARY_KEY_ID APPLE_NOTARY_ISSUER_ID; do
+            if [ -z "${!name:-}" ]; then missing+=("$name"); fi
+          done
+          if [ "${#missing[@]}" -gt 0 ]; then
+            echo "::error::macos-notarise is true but these secrets are empty or not passed: ${missing[*]}"
+            exit 1
+          fi
+          if [ "$(uname -s)" != "Darwin" ]; then
+            echo "::error::macos-notarise needs a macOS runner (runs-on: macos-*), not $(uname -s)"
+            exit 1
+          fi
+
+      # The APPLE_* secrets reach this step only (BOFF-18070); the build
+      # command decides what to do with them from MACOS_NOTARISE.
       - name: Build
         env:
           BUILD_COMMAND: ${{ inputs.build-command }}
           RELEASE_VERSION: ${{ steps.version.outputs.version }}
+          MACOS_NOTARISE: ${{ inputs.macos-notarise }}
+          APPLE_DEVELOPER_ID_P12: ${{ secrets.APPLE_DEVELOPER_ID_P12 }}
+          APPLE_DEVELOPER_ID_PASSWORD: ${{ secrets.APPLE_DEVELOPER_ID_PASSWORD }}
+          APPLE_NOTARY_KEY: ${{ secrets.APPLE_NOTARY_KEY }}
+          APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          APPLE_NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
         working-directory: ${{ inputs.working-directory }}
         run: bash -euo pipefail -c "$BUILD_COMMAND"
 
