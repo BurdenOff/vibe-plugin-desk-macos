@@ -16,8 +16,9 @@
 # Accessibility and Screen Recording permissions under "VibeControls Desk
 # Helper". An ad-hoc signature has no stable team identity: macOS ties a grant
 # to that exact build, so the person grants the permissions again after an
-# upgrade. A Developer ID signature (and notarization) removes that; it needs
-# the owner's Apple Developer account (BOFF-17995).
+# upgrade. A Developer ID signature (and notarization) removes that: every
+# release signs with Developer ID and is notarised by scripts/macos-notarise.sh
+# (BOFF-18070); only local builds and the PR check sign ad hoc.
 set -euo pipefail
 
 if [[ "$(uname -s)" != "Darwin" ]]; then

@@ -39,11 +39,23 @@
 # without the helper.
 #
 # Repository-owned change (BOFF-18070, kept on purpose): Developer ID signing
-# and notarisation of the helper. The publish job passes `macos-notarise` from
-# the repository variable MACOS_NOTARISE and the five APPLE_* organisation
-# secrets (visible to this repository only) to the reusable workflow, which
-# hands them to scripts/release-build.sh's environment only, never to the
-# plugin signature, pack or publish steps. With MACOS_NOTARISE=true the
+# and notarisation of the helper. The publish job passes `macos-notarise` and
+# five Apple credentials to the reusable workflow, which hands them to
+# scripts/release-build.sh's environment only, never to the plugin signature,
+# pack or publish steps. The reusable workflow names its inputs APPLE_*; this
+# caller fills them from the organisation secrets the Electron desktop apps
+# already sign and notarise with, so a rotation updates one secret per
+# credential (owner decision, 2026-12-03):
+#   APPLE_DEVELOPER_ID_P12      <- MAC_CSC_LINK (base64 .p12, "Developer ID
+#                                  Application: Algoshred Technologies Private
+#                                  Limited (2DBS3TWXVK)")
+#   APPLE_DEVELOPER_ID_PASSWORD <- MAC_CSC_KEY_PASSWORD
+#   APPLE_NOTARY_KEY            <- APP_STORE_CONNECT_API_KEY_BASE64 (base64 .p8)
+#   APPLE_NOTARY_KEY_ID         <- APP_STORE_CONNECT_KEY_ID
+#   APPLE_NOTARY_ISSUER_ID      <- APP_STORE_CONNECT_ISSUER_ID
+# The expected team (2DBS3TWXVK) is pinned in scripts/macos-notarise.sh rather
+# than read from APPLE_TEAM_ID, so a changed secret cannot change the team that
+# users' permission grants are bound to. With MACOS_NOTARISE=true the
 # release signs with Developer ID, notarises, staples and checks Gatekeeper
 # (scripts/macos-notarise.sh) or fails; it never falls back to an ad-hoc
 # signature. When re-vendoring, keep these lines too
@@ -53,7 +65,7 @@
 # release of this package is notarised, so `macos-notarise` is always true and
 # the `notarisation-gate` job fails the release before any macOS minute is spent
 # when the repository variable MACOS_NOTARISE is not 'true' or any of the five
-# APPLE_* secrets is empty. Setting MACOS_NOTARISE to anything else therefore
+# Apple secrets above is empty. Setting MACOS_NOTARISE to anything else therefore
 # stops releases instead of publishing an ad-hoc signed helper.
 # scripts/release-build.sh refuses an ad-hoc build under this workflow too.
 #
@@ -100,20 +112,28 @@ jobs:
       - name: Require MACOS_NOTARISE=true and every Apple secret
         env:
           MACOS_NOTARISE: ${{ vars.MACOS_NOTARISE }}
-          APPLE_DEVELOPER_ID_P12: ${{ secrets.APPLE_DEVELOPER_ID_P12 }}
-          APPLE_DEVELOPER_ID_PASSWORD: ${{ secrets.APPLE_DEVELOPER_ID_PASSWORD }}
-          APPLE_NOTARY_KEY: ${{ secrets.APPLE_NOTARY_KEY }}
-          APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
-          APPLE_NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
+          APPLE_DEVELOPER_ID_P12: ${{ secrets.MAC_CSC_LINK }}
+          APPLE_DEVELOPER_ID_PASSWORD: ${{ secrets.MAC_CSC_KEY_PASSWORD }}
+          APPLE_NOTARY_KEY: ${{ secrets.APP_STORE_CONNECT_API_KEY_BASE64 }}
+          APPLE_NOTARY_KEY_ID: ${{ secrets.APP_STORE_CONNECT_KEY_ID }}
+          APPLE_NOTARY_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
         run: |
           set -euo pipefail
           if [ "${MACOS_NOTARISE:-}" != "true" ]; then
             echo "::error::Releases of this package must be notarised: set the repository variable MACOS_NOTARISE to 'true'."
             exit 1
           fi
+          # Each pair is the reusable workflow's input name and the
+          # organisation secret that fills it.
           missing=()
-          for name in APPLE_DEVELOPER_ID_P12 APPLE_DEVELOPER_ID_PASSWORD APPLE_NOTARY_KEY APPLE_NOTARY_KEY_ID APPLE_NOTARY_ISSUER_ID; do
-            if [ -z "${!name:-}" ]; then missing+=("$name"); fi
+          for pair in \
+            APPLE_DEVELOPER_ID_P12:MAC_CSC_LINK \
+            APPLE_DEVELOPER_ID_PASSWORD:MAC_CSC_KEY_PASSWORD \
+            APPLE_NOTARY_KEY:APP_STORE_CONNECT_API_KEY_BASE64 \
+            APPLE_NOTARY_KEY_ID:APP_STORE_CONNECT_KEY_ID \
+            APPLE_NOTARY_ISSUER_ID:APP_STORE_CONNECT_ISSUER_ID; do
+            name="${pair%%:*}"
+            if [ -z "${!name:-}" ]; then missing+=("${pair#*:}"); fi
           done
           if [ "${#missing[@]}" -gt 0 ]; then
             echo "::error::Releases of this package must be notarised, but these secrets are empty or not visible to this repository: ${missing[*]}"
@@ -158,13 +178,14 @@ jobs:
       macos-notarise: true
     secrets:
       PLUGIN_SIGNING_KEY: ${{ secrets.VIBE_PLUGIN_SIGNING_KEY }}
-      # Organisation secrets, visible to this repository only. The reusable
-      # workflow passes them to the build command alone.
-      APPLE_DEVELOPER_ID_P12: ${{ secrets.APPLE_DEVELOPER_ID_P12 }}
-      APPLE_DEVELOPER_ID_PASSWORD: ${{ secrets.APPLE_DEVELOPER_ID_PASSWORD }}
-      APPLE_NOTARY_KEY: ${{ secrets.APPLE_NOTARY_KEY }}
-      APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
-      APPLE_NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
+      # The organisation secrets the Electron desktop apps sign and notarise
+      # with (see the header). The reusable workflow passes them to the build
+      # command alone.
+      APPLE_DEVELOPER_ID_P12: ${{ secrets.MAC_CSC_LINK }}
+      APPLE_DEVELOPER_ID_PASSWORD: ${{ secrets.MAC_CSC_KEY_PASSWORD }}
+      APPLE_NOTARY_KEY: ${{ secrets.APP_STORE_CONNECT_API_KEY_BASE64 }}
+      APPLE_NOTARY_KEY_ID: ${{ secrets.APP_STORE_CONNECT_KEY_ID }}
+      APPLE_NOTARY_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
 
   finalize:
     needs: publish
