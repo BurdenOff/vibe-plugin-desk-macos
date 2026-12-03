@@ -13,7 +13,14 @@
  * the PR check, so such a release fails before it builds or publishes anything.
  */
 import { describe, expect, it } from "bun:test";
-import { readFileSync } from "node:fs";
+import {
+  copyFileSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 const root = join(import.meta.dir, "..", "..");
@@ -75,9 +82,7 @@ describe("release contract for the helper app", () => {
   it("passes the Apple notarisation inputs to the release build (BOFF-18070)", () => {
     const publish = mappingAt(workflow("release.yml"), ["jobs", "publish"]);
     const inputs = mappingAt(publish, ["with"]);
-    expect(inputs["macos-notarise"]).toBe(
-      "${{ vars.MACOS_NOTARISE == 'true' }}",
-    );
+    expect(inputs["macos-notarise"]).toBe(true);
     const secrets = mappingAt(publish, ["secrets"]);
     for (const name of [
       "APPLE_DEVELOPER_ID_P12",
@@ -87,6 +92,77 @@ describe("release contract for the helper app", () => {
       "APPLE_NOTARY_ISSUER_ID",
     ]) {
       expect(secrets[name]).toBe(`\${{ secrets.${name} }}`);
+    }
+  });
+
+  it("fails the release before the build unless notarisation is configured (BOFF-18070)", () => {
+    const jobs = mappingAt(workflow("release.yml"), ["jobs"]);
+    const gate = mappingAt(jobs, ["notarisation-gate"]);
+    const publish = mappingAt(jobs, ["publish"]);
+    const needs = publish.needs;
+    expect(Array.isArray(needs) ? needs : [needs]).toContain(
+      "notarisation-gate",
+    );
+    const list = Array.isArray(gate.steps) ? gate.steps.filter(isMapping) : [];
+    expect(list).toHaveLength(1);
+    const step = list[0];
+    if (step === undefined) throw new Error("notarisation-gate has no step");
+    const env = mappingAt(step, ["env"]);
+    expect(env.MACOS_NOTARISE).toBe("${{ vars.MACOS_NOTARISE }}");
+    const run = typeof step.run === "string" ? step.run : "";
+    expect(run).toContain('if [ "${MACOS_NOTARISE:-}" != "true" ]; then');
+    for (const name of [
+      "APPLE_DEVELOPER_ID_P12",
+      "APPLE_DEVELOPER_ID_PASSWORD",
+      "APPLE_NOTARY_KEY",
+      "APPLE_NOTARY_KEY_ID",
+      "APPLE_NOTARY_ISSUER_ID",
+    ]) {
+      expect(env[name]).toBe(`\${{ secrets.${name} }}`);
+      expect(run).toContain(name);
+    }
+    expect(run).toContain("exit 1");
+    // The gate never echoes a secret value, only names.
+    expect(run).not.toMatch(/echo[^\n]*\$\{?APPLE_/);
+  });
+
+  it("refuses an ad-hoc release build under release.yml (BOFF-18070)", () => {
+    // Run a copy of the script in an empty directory, so that when the guard
+    // lets it through it fails at `bun run build` without touching this
+    // checkout.
+    const sandbox = mkdtempSync(join(tmpdir(), "release-build-"));
+    try {
+      mkdirSync(join(sandbox, "scripts"));
+      const copy = join(sandbox, "scripts", "release-build.sh");
+      copyFileSync(join(root, "scripts", "release-build.sh"), copy);
+      const run = (workflowRef: string, notarise: string) => {
+        const result = Bun.spawnSync(["bash", copy], {
+          cwd: sandbox,
+          env: {
+            PATH: process.env.PATH ?? "",
+            HOME: sandbox,
+            GITHUB_ACTIONS: "true",
+            GITHUB_WORKFLOW_REF: workflowRef,
+            MACOS_NOTARISE: notarise,
+          },
+        });
+        return { code: result.exitCode, stderr: result.stderr.toString() };
+      };
+      const refusal = "a release must be notarised";
+      const release = run(
+        "Algoshred/vibe-plugin-desk-macos/.github/workflows/release.yml@refs/heads/main",
+        "false",
+      );
+      expect(release.code).toBe(1);
+      expect(release.stderr).toContain(refusal);
+      // The PR check builds ad hoc on purpose and must get past the guard.
+      const prCheck = run(
+        "Algoshred/vibe-plugin-desk-macos/.github/workflows/pr-check.yml@refs/pull/1/merge",
+        "false",
+      );
+      expect(prCheck.stderr).not.toContain(refusal);
+    } finally {
+      rmSync(sandbox, { recursive: true, force: true });
     }
   });
 

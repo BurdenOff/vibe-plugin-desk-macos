@@ -49,6 +49,14 @@
 # signature. When re-vendoring, keep these lines too
 # (src/__tests__/release-contract.test.ts checks them).
 #
+# Notarisation is mandatory (BOFF-18070 follow-up, kept on purpose): every
+# release of this package is notarised, so `macos-notarise` is always true and
+# the `notarisation-gate` job fails the release before any macOS minute is spent
+# when the repository variable MACOS_NOTARISE is not 'true' or any of the five
+# APPLE_* secrets is empty. Setting MACOS_NOTARISE to anything else therefore
+# stops releases instead of publishing an ad-hoc signed helper.
+# scripts/release-build.sh refuses an ad-hoc build under this workflow too.
+#
 # Vendored with scripts/vendor.ts together with plugin/pr-check.yml.
 name: Release
 
@@ -80,7 +88,41 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  # Fails closed before the build (BOFF-18070): a release of this package is
+  # never published with an ad-hoc signed helper. Prints only the names of
+  # missing secrets, never a value.
+  notarisation-gate:
+    name: Notarisation is configured
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Require MACOS_NOTARISE=true and every Apple secret
+        env:
+          MACOS_NOTARISE: ${{ vars.MACOS_NOTARISE }}
+          APPLE_DEVELOPER_ID_P12: ${{ secrets.APPLE_DEVELOPER_ID_P12 }}
+          APPLE_DEVELOPER_ID_PASSWORD: ${{ secrets.APPLE_DEVELOPER_ID_PASSWORD }}
+          APPLE_NOTARY_KEY: ${{ secrets.APPLE_NOTARY_KEY }}
+          APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          APPLE_NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
+        run: |
+          set -euo pipefail
+          if [ "${MACOS_NOTARISE:-}" != "true" ]; then
+            echo "::error::Releases of this package must be notarised: set the repository variable MACOS_NOTARISE to 'true'."
+            exit 1
+          fi
+          missing=()
+          for name in APPLE_DEVELOPER_ID_P12 APPLE_DEVELOPER_ID_PASSWORD APPLE_NOTARY_KEY APPLE_NOTARY_KEY_ID APPLE_NOTARY_ISSUER_ID; do
+            if [ -z "${!name:-}" ]; then missing+=("$name"); fi
+          done
+          if [ "${#missing[@]}" -gt 0 ]; then
+            echo "::error::Releases of this package must be notarised, but these secrets are empty or not visible to this repository: ${missing[*]}"
+            exit 1
+          fi
+          echo "Notarisation is configured."
+
   publish:
+    needs: notarisation-gate
     uses: ./.github/workflows/ci-workflows--node-lib-release.yml
     permissions:
       contents: read
@@ -110,8 +152,10 @@ jobs:
       # Without the variable the release is not signed, as before.
       signing-key-id: ${{ vars.VIBE_PLUGIN_SIGNING_KEY_ID || '' }}
       # Developer ID signing and notarisation of the helper (BOFF-18070):
-      # on only when the repository variable MACOS_NOTARISE is 'true'.
-      macos-notarise: ${{ vars.MACOS_NOTARISE == 'true' }}
+      # always on. notarisation-gate above has already failed the release
+      # when MACOS_NOTARISE is not 'true' or an Apple secret is missing, and
+      # the reusable workflow checks the secrets again before the build.
+      macos-notarise: true
     secrets:
       PLUGIN_SIGNING_KEY: ${{ secrets.VIBE_PLUGIN_SIGNING_KEY }}
       # Organisation secrets, visible to this repository only. The reusable

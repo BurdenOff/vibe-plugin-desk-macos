@@ -15,7 +15,8 @@
 # APPLE_NOTARY_ISSUER_ID, stapled, and checked with Gatekeeper
 # (scripts/macos-notarise.sh). Any failure fails the release; it never falls
 # back to an ad-hoc signature. Without MACOS_NOTARISE (the PR check, a local
-# build) the helper is signed ad hoc, as before.
+# build) the helper is signed ad hoc, as before; under the release workflow an
+# ad-hoc build is refused.
 set -euo pipefail
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
@@ -32,6 +33,17 @@ case "$notarise" in
     exit 1
     ;;
 esac
+
+# The release workflow always notarises (BOFF-18070 follow-up). Its
+# notarisation-gate job already refuses to start without MACOS_NOTARISE=true
+# and the Apple secrets; this check makes sure no release build of this file
+# can ever produce an ad-hoc signed helper, even if a later edit to the
+# workflow drops the gate. In a reusable workflow GITHUB_WORKFLOW_REF names
+# the calling workflow, so this matches release.yml and not the PR check.
+if [[ "${GITHUB_ACTIONS:-}" == "true" && "${GITHUB_WORKFLOW_REF:-}" == */.github/workflows/release.yml@* && "$notarise" != "true" ]]; then
+  echo "release-build: a release must be notarised, but MACOS_NOTARISE is '$notarise'; refusing to build an ad-hoc signed helper" >&2
+  exit 1
+fi
 
 # Take the Apple credentials out of the environment before anything else runs,
 # so `bun run build`, the Swift build and the npm pack check never see them.
