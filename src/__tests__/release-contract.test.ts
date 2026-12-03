@@ -72,6 +72,65 @@ describe("release contract for the helper app", () => {
     );
   });
 
+  it("passes the Apple notarisation inputs to the release build (BOFF-18070)", () => {
+    const publish = mappingAt(workflow("release.yml"), ["jobs", "publish"]);
+    const inputs = mappingAt(publish, ["with"]);
+    expect(inputs["macos-notarise"]).toBe(
+      "${{ vars.MACOS_NOTARISE == 'true' }}",
+    );
+    const secrets = mappingAt(publish, ["secrets"]);
+    for (const name of [
+      "APPLE_DEVELOPER_ID_P12",
+      "APPLE_DEVELOPER_ID_PASSWORD",
+      "APPLE_NOTARY_KEY",
+      "APPLE_NOTARY_KEY_ID",
+      "APPLE_NOTARY_ISSUER_ID",
+    ]) {
+      expect(secrets[name]).toBe(`\${{ secrets.${name} }}`);
+    }
+  });
+
+  it("the vendored reusable workflow hands the Apple secrets to the build command only", () => {
+    const reusable = workflow("ci-workflows--node-lib-release.yml");
+    const call = mappingAt(reusable, ["on", "workflow_call"]);
+    expect(mappingAt(call, ["inputs", "macos-notarise"]).default).toBe(false);
+    const build = mappingAt(reusable, ["jobs", "build"]);
+    const list = Array.isArray(build.steps)
+      ? build.steps.filter(isMapping)
+      : [];
+    const users = list
+      .filter((step) => JSON.stringify(step).includes("secrets.APPLE_"))
+      .map((step) => step.name);
+    expect(users).toEqual(["Check the Apple notarisation secrets", "Build"]);
+    const buildStep = list.find((step) => step.name === "Build");
+    expect(isMapping(buildStep?.env) && buildStep.env.MACOS_NOTARISE).toBe(
+      "${{ inputs.macos-notarise }}",
+    );
+    const publishJob = JSON.stringify(mappingAt(reusable, ["jobs", "publish"]));
+    expect(publishJob).not.toContain("APPLE_");
+  });
+
+  it("notarises through scripts/macos-notarise.sh and fails closed", () => {
+    const script = read("scripts/release-build.sh");
+    expect(script).toContain('source "$root/scripts/macos-notarise.sh"');
+    expect(script).toContain("trap cleanup EXIT");
+    expect(script).toContain('"$app/Contents/CodeResources"');
+    const notarise = read("scripts/macos-notarise.sh");
+    for (const part of [
+      "security create-keychain",
+      "security delete-keychain",
+      "xcrun notarytool submit",
+      "--wait",
+      "xcrun stapler staple",
+      "xcrun stapler validate",
+      "spctl --assess -vv --type execute",
+      "source=Notarized Developer ID",
+      'NOTARISE_EXPECTED_TEAM="2DBS3TWXVK"',
+    ]) {
+      expect(notarise).toContain(part);
+    }
+  });
+
   it("runs the release build on macOS in every PR and gates on it", () => {
     const jobs = mappingAt(workflow("pr-check.yml"), ["jobs"]);
     const helper = mappingAt(jobs, ["macos-helper"]);

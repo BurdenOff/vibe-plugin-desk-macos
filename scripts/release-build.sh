@@ -6,6 +6,16 @@
 # version is stamped into package.json and before the plugin signature
 # (BOFF-16561) is made, so that signature covers the helper bundle. The PR
 # check runs it too, so a change that breaks the helper fails before merge.
+#
+# Developer ID signing and notarisation (BOFF-18070). With MACOS_NOTARISE=true
+# (the release workflow sets it from the repository variable of the same name)
+# the helper is signed with the Developer ID Application certificate from
+# APPLE_DEVELOPER_ID_P12 / APPLE_DEVELOPER_ID_PASSWORD, notarised with the App
+# Store Connect key APPLE_NOTARY_KEY / APPLE_NOTARY_KEY_ID /
+# APPLE_NOTARY_ISSUER_ID, stapled, and checked with Gatekeeper
+# (scripts/macos-notarise.sh). Any failure fails the release; it never falls
+# back to an ad-hoc signature. Without MACOS_NOTARISE (the PR check, a local
+# build) the helper is signed ad hoc, as before.
 set -euo pipefail
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
@@ -14,8 +24,52 @@ cd "$root"
 app="bin/VibeControls Desk Helper.app"
 executable="$app/Contents/MacOS/vibe-desk-macos-helper"
 
+notarise="${MACOS_NOTARISE:-false}"
+case "$notarise" in
+  true | false) ;;
+  *)
+    echo "release-build: MACOS_NOTARISE must be 'true' or 'false', not '$notarise'" >&2
+    exit 1
+    ;;
+esac
+
+# Take the Apple credentials out of the environment before anything else runs,
+# so `bun run build`, the Swift build and the npm pack check never see them.
+# Only the notarisation steps read these (unexported) shell variables.
+notarise_p12="${APPLE_DEVELOPER_ID_P12:-}"
+notarise_p12_password="${APPLE_DEVELOPER_ID_PASSWORD:-}"
+notarise_key="${APPLE_NOTARY_KEY:-}"
+notarise_key_id="${APPLE_NOTARY_KEY_ID:-}"
+notarise_issuer_id="${APPLE_NOTARY_ISSUER_ID:-}"
+unset APPLE_DEVELOPER_ID_P12 APPLE_DEVELOPER_ID_PASSWORD APPLE_NOTARY_KEY APPLE_NOTARY_KEY_ID APPLE_NOTARY_ISSUER_ID
+
+listing=""
+cleanup() {
+  if declare -F notarise_cleanup >/dev/null; then
+    notarise_cleanup
+  fi
+  if [[ -n "$listing" ]]; then
+    rm -f "$listing"
+  fi
+}
+trap cleanup EXIT
+
+if [[ "$notarise" == "true" ]]; then
+  # shellcheck source=scripts/macos-notarise.sh
+  source "$root/scripts/macos-notarise.sh"
+  notarise_begin
+else
+  unset notarise_p12 notarise_p12_password notarise_key notarise_key_id notarise_issuer_id
+fi
+
 bun run build
 bash scripts/build-helper.sh
+
+if [[ "$notarise" == "true" ]]; then
+  notarise_app "$app"
+  # Only the notary steps needed them.
+  unset notarise_p12 notarise_p12_password notarise_key notarise_key_id notarise_issuer_id
+fi
 
 # Both slices: Apple silicon Macs and Intel Macs (EC2 mac1.metal is Intel).
 archs="$(lipo -archs "$executable")"
@@ -35,18 +89,28 @@ fi
 
 # Every part of the bundle must be in the tarball. A bundle without its
 # _CodeSignature fails codesign checks, and one without its executable never
-# starts (the plugin then reports the helper missing).
+# starts (the plugin then reports the helper missing). A notarised bundle also
+# carries its stapled ticket (Contents/CodeResources), which lets Gatekeeper
+# accept it offline.
+required=(
+  "$app/Contents/Info.plist"
+  "$app/Contents/MacOS/vibe-desk-macos-helper"
+  "$app/Contents/_CodeSignature/CodeResources"
+)
+if [[ "$notarise" == "true" ]]; then
+  required+=("$app/Contents/CodeResources")
+fi
 listing="$(mktemp)"
-trap 'rm -f "$listing"' EXIT
 npm pack --dry-run --json --ignore-scripts | jq -r '.[0].files[].path' | sed 's#^\./##' > "$listing"
-for file in \
-  "$app/Contents/Info.plist" \
-  "$app/Contents/MacOS/vibe-desk-macos-helper" \
-  "$app/Contents/_CodeSignature/CodeResources"; do
+for file in "${required[@]}"; do
   if ! grep -Fxq -- "$file" "$listing"; then
     echo "release-build: npm would not pack '$file'" >&2
     exit 1
   fi
 done
 
-echo "release-build: dist/ and $app ($archs) are ready to sign and pack"
+if [[ "$notarise" == "true" ]]; then
+  echo "release-build: dist/ and $app ($archs, Developer ID, notarised and stapled) are ready to sign and pack"
+else
+  echo "release-build: dist/ and $app ($archs) are ready to sign and pack"
+fi
