@@ -44,23 +44,40 @@ notarise_fail() {
   exit 1
 }
 
+# The name an operator acts on for a credential variable: the reusable
+# workflow's APPLE_* input and the organisation secret release.yml fills it
+# from. Names only, never values.
+notarise_label() {
+  case "$1" in
+    notarise_p12) echo "APPLE_DEVELOPER_ID_P12 (organisation secret MAC_CSC_LINK)" ;;
+    notarise_p12_password) echo "APPLE_DEVELOPER_ID_PASSWORD (organisation secret MAC_CSC_KEY_PASSWORD)" ;;
+    notarise_key) echo "APPLE_NOTARY_KEY (organisation secret APP_STORE_CONNECT_API_KEY_BASE64)" ;;
+    notarise_key_id) echo "APPLE_NOTARY_KEY_ID (organisation secret APP_STORE_CONNECT_KEY_ID)" ;;
+    notarise_issuer_id) echo "APPLE_NOTARY_ISSUER_ID (organisation secret APP_STORE_CONNECT_ISSUER_ID)" ;;
+    *) echo "$1" ;;
+  esac
+}
+
 # Checks that every credential is present (names only, never values).
 notarise_require_credentials() {
   local missing=() name
   for name in notarise_p12 notarise_p12_password notarise_key notarise_key_id notarise_issuer_id; do
     if [[ -z "${!name:-}" ]]; then
-      missing+=("$name")
+      missing+=("$(notarise_label "$name")")
     fi
   done
   if ((${#missing[@]} > 0)); then
-    local names="${missing[*]}"
-    names="${names//notarise_p12_password/APPLE_DEVELOPER_ID_PASSWORD}"
-    names="${names//notarise_p12/APPLE_DEVELOPER_ID_P12}"
-    names="${names//notarise_key_id/APPLE_NOTARY_KEY_ID}"
-    names="${names//notarise_issuer_id/APPLE_NOTARY_ISSUER_ID}"
-    names="${names//notarise_key/APPLE_NOTARY_KEY}"
-    notarise_fail "MACOS_NOTARISE=true but these are empty: $names"
+    local names
+    names="$(printf '%s, ' "${missing[@]}")"
+    notarise_fail "MACOS_NOTARISE=true but these are empty: ${names%, }"
   fi
+}
+
+# Decodes a base64 credential into a file. Whitespace is dropped first, so a
+# value stored with line breaks (as `base64` wraps by default) decodes too.
+notarise_decode() {
+  local value="$1" out="$2"
+  tr -d '[:space:]' <<<"$value" | base64 -d >"$out" 2>/dev/null && [[ -s "$out" ]]
 }
 
 notarise_begin() {
@@ -92,8 +109,8 @@ notarise_begin() {
   security unlock-keychain -p "$kcpw" "$notarise_keychain"
 
   local p12="$notarise_work/id.p12"
-  if ! base64 -d <<<"$notarise_p12" >"$p12" 2>/dev/null || [[ ! -s "$p12" ]]; then
-    notarise_fail "APPLE_DEVELOPER_ID_P12 is not valid base64"
+  if ! notarise_decode "$notarise_p12" "$p12"; then
+    notarise_fail "$(notarise_label notarise_p12) is not valid base64"
   fi
   security import "$p12" -k "$notarise_keychain" -P "$notarise_p12_password" -T /usr/bin/codesign >/dev/null
   rm -f "$p12"
@@ -141,8 +158,8 @@ notarise_app() {
 
   local zip="$notarise_work/helper.zip" key="$notarise_work/AuthKey.p8"
   ditto -c -k --keepParent "$app" "$zip"
-  if ! base64 -d <<<"$notarise_key" >"$key" 2>/dev/null || [[ ! -s "$key" ]]; then
-    notarise_fail "APPLE_NOTARY_KEY is not valid base64"
+  if ! notarise_decode "$notarise_key" "$key"; then
+    notarise_fail "$(notarise_label notarise_key) is not valid base64"
   fi
 
   local result status=0

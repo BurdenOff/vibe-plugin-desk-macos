@@ -54,6 +54,20 @@ const steps = (job: Mapping): string[] => {
     .map((step) => (typeof step.run === "string" ? step.run.trim() : ""));
 };
 
+/**
+ * The reusable workflow's Apple inputs and the organisation secrets that fill
+ * them (BOFF-18070, owner decision 2026-12-03): the secrets the Electron
+ * desktop apps already sign and notarise with, so a rotation updates one
+ * secret per credential and no copy goes stale.
+ */
+const APPLE_SECRET_SOURCES: Readonly<Record<string, string>> = {
+  APPLE_DEVELOPER_ID_P12: "MAC_CSC_LINK",
+  APPLE_DEVELOPER_ID_PASSWORD: "MAC_CSC_KEY_PASSWORD",
+  APPLE_NOTARY_KEY: "APP_STORE_CONNECT_API_KEY_BASE64",
+  APPLE_NOTARY_KEY_ID: "APP_STORE_CONNECT_KEY_ID",
+  APPLE_NOTARY_ISSUER_ID: "APP_STORE_CONNECT_ISSUER_ID",
+};
+
 describe("release contract for the helper app", () => {
   it("builds the release on macOS with scripts/release-build.sh", () => {
     const publish = mappingAt(workflow("release.yml"), [
@@ -84,15 +98,21 @@ describe("release contract for the helper app", () => {
     const inputs = mappingAt(publish, ["with"]);
     expect(inputs["macos-notarise"]).toBe(true);
     const secrets = mappingAt(publish, ["secrets"]);
-    for (const name of [
-      "APPLE_DEVELOPER_ID_P12",
-      "APPLE_DEVELOPER_ID_PASSWORD",
-      "APPLE_NOTARY_KEY",
-      "APPLE_NOTARY_KEY_ID",
-      "APPLE_NOTARY_ISSUER_ID",
-    ]) {
-      expect(secrets[name]).toBe(`\${{ secrets.${name} }}`);
+    for (const [input, source] of Object.entries(APPLE_SECRET_SOURCES)) {
+      expect(secrets[input]).toBe(`\${{ secrets.${source} }}`);
     }
+  });
+
+  it("fills the Apple inputs from the existing organisation secrets only (BOFF-18070)", () => {
+    const text = read(".github/workflows/release.yml");
+    // No duplicate APPLE_* organisation secret is read any more: a stale copy
+    // would keep signing with a credential after its rotation.
+    expect(text).not.toMatch(/secrets\.APPLE_/);
+    // The expected team stays pinned in the script, not taken from a secret.
+    expect(text).not.toContain("secrets.APPLE_TEAM_ID");
+    expect(read("scripts/macos-notarise.sh")).toContain(
+      'NOTARISE_EXPECTED_TEAM="2DBS3TWXVK"',
+    );
   });
 
   it("fails the release before the build unless notarisation is configured (BOFF-18070)", () => {
@@ -111,19 +131,65 @@ describe("release contract for the helper app", () => {
     expect(env.MACOS_NOTARISE).toBe("${{ vars.MACOS_NOTARISE }}");
     const run = typeof step.run === "string" ? step.run : "";
     expect(run).toContain('if [ "${MACOS_NOTARISE:-}" != "true" ]; then');
-    for (const name of [
-      "APPLE_DEVELOPER_ID_P12",
-      "APPLE_DEVELOPER_ID_PASSWORD",
-      "APPLE_NOTARY_KEY",
-      "APPLE_NOTARY_KEY_ID",
-      "APPLE_NOTARY_ISSUER_ID",
-    ]) {
-      expect(env[name]).toBe(`\${{ secrets.${name} }}`);
-      expect(run).toContain(name);
+    for (const [input, source] of Object.entries(APPLE_SECRET_SOURCES)) {
+      expect(env[input]).toBe(`\${{ secrets.${source} }}`);
+      // The gate checks the input and names the organisation secret.
+      expect(run).toContain(`${input}:${source}`);
     }
     expect(run).toContain("exit 1");
     // The gate never echoes a secret value, only names.
-    expect(run).not.toMatch(/echo[^\n]*\$\{?APPLE_/);
+    expect(run).not.toMatch(/echo[^\n]*\$\{?!?(APPLE_|MAC_|APP_STORE_|name\b)/);
+  });
+
+  it("the notarisation gate names the empty organisation secrets, never a value (BOFF-18070)", () => {
+    const gate = mappingAt(workflow("release.yml"), [
+      "jobs",
+      "notarisation-gate",
+    ]);
+    const list = Array.isArray(gate.steps) ? gate.steps.filter(isMapping) : [];
+    const step = list[0];
+    if (step === undefined || typeof step.run !== "string") {
+      throw new Error("notarisation-gate has no run step");
+    }
+    const script = step.run;
+    const sentinel = "do-not-print-this-value";
+    const gateRun = (notarise: string, filled: readonly string[]) => {
+      const env: Record<string, string> = {
+        PATH: process.env.PATH ?? "",
+        MACOS_NOTARISE: notarise,
+      };
+      for (const input of filled) env[input] = sentinel;
+      const result = Bun.spawnSync(["bash", "-c", script], { env });
+      return {
+        code: result.exitCode,
+        out: result.stdout.toString() + result.stderr.toString(),
+      };
+    };
+    const inputs = Object.keys(APPLE_SECRET_SOURCES);
+
+    const off = gateRun("false", inputs);
+    expect(off.code).toBe(1);
+    expect(off.out).toContain("MACOS_NOTARISE");
+
+    const partial = gateRun(
+      "true",
+      inputs.filter((input) => input !== "APPLE_NOTARY_KEY"),
+    );
+    expect(partial.code).toBe(1);
+    expect(partial.out).toContain("APP_STORE_CONNECT_API_KEY_BASE64");
+    expect(partial.out).not.toContain("MAC_CSC_LINK");
+    expect(partial.out).not.toContain(sentinel);
+
+    const none = gateRun("true", []);
+    expect(none.code).toBe(1);
+    for (const source of Object.values(APPLE_SECRET_SOURCES)) {
+      expect(none.out).toContain(source);
+    }
+
+    const all = gateRun("true", inputs);
+    expect(all.code).toBe(0);
+    expect(all.out).toContain("Notarisation is configured.");
+    expect(all.out).not.toContain(sentinel);
   });
 
   it("refuses an ad-hoc release build under release.yml (BOFF-18070)", () => {
