@@ -79,6 +79,17 @@ let v3RefusedApps: Set<String> = [
     "com.github.wez.wezterm",
     "co.zeit.hyper",
     "com.vibecontrols.desk-helper",
+    // Opens any document in its default app, a script included.
+    "com.apple.finder",
+    "org.python.pythonlauncher",
+]
+
+/// Documents `open_app` never hands over: scripts and executables would run
+/// in whatever app opens them by default.
+let v3RefusedDocumentExtensions: Set<String> = [
+    "app", "command", "tool", "terminal", "sh", "bash", "zsh", "csh", "ksh", "fish",
+    "py", "pyc", "rb", "pl", "php", "js", "mjs", "ts", "scpt", "scptd", "applescript",
+    "workflow", "shortcut", "pkg", "mpkg", "dmg", "jar", "exe",
 ]
 
 // MARK: - Errors
@@ -606,7 +617,11 @@ func find(_ params: [String: Any]) throws -> [String: Any] {
 
 /// One attribute value as text, or nil when it has no plain text form.
 func attributeText(_ element: AXUIElement, _ name: String) -> String? {
-    if isSecure(element) && ["AXValue", "AXSelectedText", "AXValueDescription"].contains(name) { return nil }
+    // Not even the length of a secure value.
+    if isSecure(element) && [
+        "AXValue", "AXSelectedText", "AXValueDescription", "AXNumberOfCharacters",
+        "AXSelectedTextRange", "AXSelectedTextRanges", "AXVisibleCharacterRange", "AXInsertionPointLineNumber",
+    ].contains(name) { return nil }
     guard let value = attribute(element, name) else { return nil }
     if let text = value as? String { return String(text.prefix(v3MaxValueChars)) }
     if let number = value as? NSNumber {
@@ -897,6 +912,11 @@ func documentURLs(_ args: [String]) throws -> [URL] {
             var isDirectory: ObjCBool = false
             guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory), !isDirectory.boolValue else {
                 throw notFound("no file at \(arg)")
+            }
+            let resolved = url.resolvingSymlinksInPath()
+            let executable = FileManager.default.isExecutableFile(atPath: resolved.path)
+            if executable || v3RefusedDocumentExtensions.contains(resolved.pathExtension.lowercased()) {
+                throw unsupported("open_app does not hand over scripts or executables (\(resolved.lastPathComponent))")
             }
             return url
         }
