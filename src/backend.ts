@@ -18,6 +18,19 @@
  *     control" indicator, drawn by the helper as a menu bar item and a
  *     border around the screen.
  *
+ * Desk contract v3 (P2-05m, `v3.ts`): `capabilities()` reports the v3
+ * actions, the `ref`, `point`, `window` and `selector` targets and the `ax`
+ * selector platform; `sessions()` reports the Aqua session, locked or not.
+ * The v3 actions need Accessibility and are refused `DESK_UNAVAILABLE` while
+ * the screen is locked; the version 2 actions keep their behaviour. A target
+ * that finds nothing carries `error.detail.matches = 0` (the guard removes
+ * `detail` for version 2 callers).
+ *
+ * The backend does not set `enforcesAppScope` (BOFF-18156): the desk meta
+ * never passes it an app scope, and on a person's own Mac under a Steward's
+ * app list the meta runs only the actions whose input goes to the app in
+ * front.
+ *
  * Fencing, idempotency, timeouts, consent and the kill switch are the desk
  * meta's (`@vibecontrols/vibe-plugin-desk`), not this backend's.
  */
@@ -27,6 +40,8 @@ import type {
   DeskBackend,
   DeskBackendResult,
   DeskErrorCode,
+  DeskProviderCapabilities,
+  DeskSession,
 } from "@vibecontrols/plugin-sdk/desk";
 
 import {
@@ -36,8 +51,19 @@ import {
   type MacPermission,
   type MacPermissions,
 } from "./native.js";
+import {
+  hasSnapshotOptions,
+  isMacV3Action,
+  MAC_SELECTOR_PLATFORMS,
+  MAC_TARGET_KINDS,
+  MAC_V3_ACTIONS,
+  readErrorDetail,
+  readSession,
+  runV3,
+} from "./v3.js";
 
-export const MAC_ACTIONS = [
+/** The version 2 actions, unchanged since BOFF-16565. */
+export const MAC_V2_ACTIONS = [
   "screenshot",
   "snapshot",
   "click",
@@ -47,11 +73,20 @@ export const MAC_ACTIONS = [
   "focus_window",
 ] as const satisfies readonly DeskActionType[];
 
-type MacAction = Extract<DeskAction, { type: (typeof MAC_ACTIONS)[number] }>;
+/** Every action this desk runs: version 2, then desk contract v3 (P2-05m). */
+export const MAC_ACTIONS = [
+  ...MAC_V2_ACTIONS,
+  ...MAC_V3_ACTIONS,
+] as const satisfies readonly DeskActionType[];
+
+type MacV2Action = Extract<
+  DeskAction,
+  { type: (typeof MAC_V2_ACTIONS)[number] }
+>;
 
 /** The macOS permissions each action needs. */
 export const REQUIRED_PERMISSIONS: Record<
-  MacAction["type"],
+  (typeof MAC_ACTIONS)[number],
   readonly MacPermission[]
 > = {
   screenshot: ["screenRecording"],
@@ -61,6 +96,18 @@ export const REQUIRED_PERMISSIONS: Record<
   key: ["accessibility"],
   scroll: ["accessibility"],
   focus_window: ["accessibility"],
+  find: ["accessibility"],
+  get: ["accessibility"],
+  invoke: ["accessibility"],
+  set_value: ["accessibility"],
+  toggle: ["accessibility"],
+  select: ["accessibility"],
+  expand: ["accessibility"],
+  list_windows: ["accessibility"],
+  open_app: ["accessibility"],
+  close_app: ["accessibility"],
+  window_state: ["accessibility"],
+  highlight: ["accessibility"],
 };
 
 const SETTINGS_PANE: Record<MacPermission, string> = {
@@ -101,17 +148,43 @@ export interface MacDeskOptions {
   onWarn?: (message: string) => void;
 }
 
-const isMacAction = (action: DeskAction): action is MacAction =>
-  (MAC_ACTIONS as readonly string[]).includes(action.type);
+const isMacV2Action = (action: DeskAction): action is MacV2Action =>
+  (MAC_V2_ACTIONS as readonly string[]).includes(action.type);
 
-const fail = (code: DeskErrorCode, message: string): DeskBackendResult => ({
+const fail = (
+  code: DeskErrorCode,
+  message: string,
+  detail?: Record<string, unknown>,
+): DeskBackendResult => ({
   ok: false,
-  error: { code, message },
+  error: { code, message, ...(detail ? { detail } : {}) },
 });
 
 export class MacDeskBackend implements DeskBackend {
   readonly kind = "macos";
   readonly actions: readonly DeskActionType[] = MAC_ACTIONS;
+
+  /** Desk contract v3: what this provider resolves (section 6). */
+  capabilities(): DeskProviderCapabilities {
+    return {
+      actions: [...MAC_ACTIONS],
+      targetKinds: [...MAC_TARGET_KINDS],
+      selectorPlatforms: [...MAC_SELECTOR_PLATFORMS],
+    };
+  }
+
+  /**
+   * Desk contract v3 section 9: the one Aqua session this desk drives (the
+   * desk meta adds `busy`). Never prompts for a permission; the missing ones
+   * are listed. Throws when the helper cannot answer.
+   */
+  async sessions(signal?: AbortSignal): Promise<DeskSession[]> {
+    return [
+      readSession(
+        await this.native.v3("session", {}, signal ? { signal } : {}),
+      ),
+    ];
+  }
 
   private cached: { at: number; value: MacPermissions } | null = null;
   // When each permission was last prompted for. Within `repromptAfterMs` the
@@ -175,29 +248,37 @@ export class MacDeskBackend implements DeskBackend {
     action: DeskAction,
     context: Parameters<DeskBackend["act"]>[1],
   ): Promise<DeskBackendResult> {
-    if (!isMacAction(action)) {
+    const { signal } = context;
+    let needed: readonly MacPermission[];
+    let job: () => Promise<DeskBackendResult>;
+    if (isMacV3Action(action)) {
+      needed = REQUIRED_PERMISSIONS[action.type];
+      job = () => runV3(this.native, action, signal);
+    } else if (hasSnapshotOptions(action)) {
+      needed = REQUIRED_PERMISSIONS.snapshot;
+      job = () => runV3(this.native, action, signal);
+    } else if (isMacV2Action(action)) {
+      needed = REQUIRED_PERMISSIONS[action.type];
+      job = () => this.run(action, signal);
+    } else {
       return fail("DESK_OFFLINE", `the macOS desk cannot ${action.type}`);
     }
-    const { signal } = context;
     try {
-      const missing = await this.missingPermissions(
-        REQUIRED_PERMISSIONS[action.type],
-        signal,
-      );
+      const missing = await this.missingPermissions(needed, signal);
       if (missing.length) {
         return fail(
           "DESK_OFFLINE",
           permissionMessage(missing[0]!, this.appLabel),
         );
       }
-      return await this.run(action, signal);
+      return await job();
     } catch (err) {
       return this.failure(err);
     }
   }
 
   private async run(
-    action: MacAction,
+    action: MacV2Action,
     signal: AbortSignal,
   ): Promise<DeskBackendResult> {
     const opts = { signal };
@@ -244,7 +325,21 @@ export class MacDeskBackend implements DeskBackend {
     if (err instanceof MacNativeError) {
       switch (err.code) {
         case "TARGET_NOT_FOUND":
-          return fail("TARGET_NOT_FOUND", err.message);
+          return fail(
+            "TARGET_NOT_FOUND",
+            err.message,
+            readErrorDetail(err.detail) ?? { matches: 0 },
+          );
+        case "DESK_UNAVAILABLE":
+          return fail(
+            "DESK_UNAVAILABLE",
+            err.message,
+            readErrorDetail(err.detail),
+          );
+        case "UNSUPPORTED_ON_DESK":
+          return fail("UNSUPPORTED_ON_DESK", err.message);
+        case "TIMEOUT":
+          return fail("TIMEOUT", err.message);
         case "CANCELLED":
           return fail("TIMEOUT", "the action was cancelled");
         case "PERMISSION_DENIED":

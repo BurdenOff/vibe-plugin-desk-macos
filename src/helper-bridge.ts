@@ -23,6 +23,7 @@ import {
   type MacPermissions,
   type MacSnapshot,
   type MacTarget,
+  type MacV3Method,
 } from "./native.js";
 
 /** A running helper, as {@link createHelperBridge} sees it. */
@@ -80,6 +81,9 @@ const ERROR_CODES: ReadonlySet<MacNativeErrorCode> = new Set([
   "CANCELLED",
   "UNSUPPORTED",
   "HELPER_FAILED",
+  "DESK_UNAVAILABLE",
+  "UNSUPPORTED_ON_DESK",
+  "TIMEOUT",
 ]);
 
 type Json = Record<string, unknown>;
@@ -110,7 +114,8 @@ function parseError(value: unknown): MacNativeError {
     value["permission"] === "screenRecording"
       ? value["permission"]
       : undefined;
-  return new MacNativeError(code, message, permission);
+  const detail = isRecord(value["detail"]) ? value["detail"] : undefined;
+  return new MacNativeError(code, message, permission, detail);
 }
 
 function parsePermissions(value: unknown): MacPermissions {
@@ -446,6 +451,7 @@ export function createHelperBridge(
       indicator = state;
       return none(call("indicator", { state }));
     },
+    v3: (method: MacV3Method, params, options) => call(method, params, options),
     async close() {
       if (closed) return;
       closed = true;
