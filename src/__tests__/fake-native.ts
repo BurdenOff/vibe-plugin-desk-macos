@@ -11,8 +11,10 @@ import {
   type MacPermission,
   type MacPermissions,
   type MacSnapshot,
+  type MacV3Method,
   type RequestPermissionsOptions,
 } from "../native.js";
+import { FakeAxDesk } from "./fake-v3.js";
 
 export const PNG = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]);
 
@@ -36,6 +38,8 @@ export class FakeMacNative implements MacNativeBridge {
   hang: string | null = null;
   indicator: MacIndicatorState | null = null;
   closed = false;
+  /** The in-memory Mac behind the desk contract v3 methods. */
+  readonly desk = new FakeAxDesk();
 
   constructor(private readonly options: FakeOptions = {}) {
     this.state = {
@@ -131,6 +135,16 @@ export class FakeMacNative implements MacNativeBridge {
   async showIndicator(state: MacIndicatorState | null) {
     await this.record("indicator", [state], undefined, () => undefined);
     this.indicator = state;
+  }
+
+  v3(
+    method: MacV3Method,
+    params: Record<string, unknown>,
+    options?: CallOptions,
+  ) {
+    return this.record(method, [params], options, () =>
+      this.desk.call(method, params),
+    );
   }
 
   async close() {

@@ -23,6 +23,7 @@ import {
 
 import { MAC_ACTIONS, MacDeskBackend } from "../backend.js";
 import { FakeMacNative, PNG } from "./fake-native.js";
+import { BOLD, FOLDER, SAVE, STYLE, TEXT } from "./v3-targets.js";
 
 const dirs: string[] = [];
 afterAll(() => {
@@ -63,6 +64,18 @@ const SAMPLE: Record<(typeof MAC_ACTIONS)[number], DeskAction> = {
   key: { type: "key", keys: ["cmd", "s"] },
   scroll: { type: "scroll", dx: 0, dy: 120 },
   focus_window: { type: "focus_window", app: "Notes" },
+  find: { type: "find", target: { by: "window", app: "TextEdit" } },
+  get: { type: "get", target: { by: "window", app: "TextEdit" }, what: "name" },
+  invoke: { type: "invoke", target: SAVE },
+  set_value: { type: "set_value", target: TEXT, value: "x" },
+  toggle: { type: "toggle", target: BOLD },
+  select: { type: "select", target: STYLE, item: "Bold" },
+  expand: { type: "expand", target: FOLDER },
+  list_windows: { type: "list_windows" },
+  open_app: { type: "open_app", app: "com.apple.Chess" },
+  close_app: { type: "close_app", app: "Calculator" },
+  window_state: { type: "window_state", app: "TextEdit", state: "minimized" },
+  highlight: { type: "highlight", target: SAVE, durationMs: 5 },
 };
 
 describe("common desk API: macOS backend", () => {

@@ -19,6 +19,9 @@
  *   helper -> agent   { "id": 1, "ok": true, "result": { ... } }
  *   helper -> agent   { "id": 1, "ok": false, "error": { "code": "...", "message": "..." } }
  *   agent  -> helper  { "id": 2, "method": "cancel", "params": { "target": 1 } }
+ *
+ * A desk contract v3 error also carries `"detail": { ... }` (for example
+ * `{ "matches": 0 }` or `{ "reason": "locked" }`).
  */
 import type { DeskTarget } from "@vibecontrols/plugin-sdk/desk";
 
@@ -71,7 +74,11 @@ export type MacNativeErrorCode =
   | "TARGET_NOT_FOUND"
   | "CANCELLED"
   | "UNSUPPORTED"
-  | "HELPER_FAILED";
+  | "HELPER_FAILED"
+  // Desk contract v3 (P2-05m): the codes of the same name in the contract.
+  | "DESK_UNAVAILABLE"
+  | "UNSUPPORTED_ON_DESK"
+  | "TIMEOUT";
 
 export class MacNativeError extends Error {
   constructor(
@@ -79,11 +86,39 @@ export class MacNativeError extends Error {
     message: string,
     /** Set with PERMISSION_DENIED: which permission is missing. */
     readonly permission?: MacPermission,
+    /**
+     * The helper's `error.detail`, as sent (desk contract v3: `matches`,
+     * `candidates`, `reason`). The backend keeps only the known fields.
+     */
+    readonly detail?: Record<string, unknown>,
   ) {
     super(message);
     this.name = "MacNativeError";
   }
 }
+
+/**
+ * The helper methods of desk contract v3 (P2-05m; `V3.swift`). Their
+ * parameters and results are read and checked by `v3.ts`.
+ */
+export const MAC_V3_METHODS = [
+  "session",
+  "find",
+  "get",
+  "invoke",
+  "setValue",
+  "toggle",
+  "select",
+  "expand",
+  "listWindows",
+  "openApp",
+  "closeApp",
+  "windowState",
+  "highlight",
+  "treeSnapshot",
+] as const;
+
+export type MacV3Method = (typeof MAC_V3_METHODS)[number];
 
 export interface CallOptions {
   signal?: AbortSignal;
@@ -140,5 +175,14 @@ export interface MacNativeBridge {
   activeApp(options?: CallOptions): Promise<MacAppInfo | null>;
   /** Show (state) or hide (null) the "Steward in control" indicator. */
   showIndicator(state: MacIndicatorState | null): Promise<void>;
+  /**
+   * One desk contract v3 call (P2-05m). Resolves with the helper's result,
+   * unchecked: `v3.ts` reads it. Rejects with a {@link MacNativeError}.
+   */
+  v3(
+    method: MacV3Method,
+    params: Record<string, unknown>,
+    options?: CallOptions,
+  ): Promise<unknown>;
   close(): Promise<void>;
 }

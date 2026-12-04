@@ -137,6 +137,8 @@ struct HelperError: Error {
     let code: String
     let message: String
     var permission: String? = nil
+    /// Desk contract v3 `error.detail` (for example `matches`, `reason`).
+    var detail: [String: Any]? = nil
 }
 
 func reply(_ id: Int, _ result: Result<Any?, HelperError>) {
@@ -146,6 +148,7 @@ func reply(_ id: Int, _ result: Result<Any?, HelperError>) {
     case .failure(let error):
         var body: [String: Any] = ["code": error.code, "message": error.message]
         if let permission = error.permission { body["permission"] = permission }
+        if let detail = error.detail { body["detail"] = detail }
         emit(["id": id, "ok": false, "error": body])
     }
 }
@@ -212,7 +215,9 @@ func findApp(_ name: String) -> NSRunningApplication? {
 
 // MARK: - Accessibility tree
 
-/// Refs from the last snapshot. Valid until the next one.
+/// Refs from the last snapshot (or v3 find or tree snapshot). Valid until
+/// the next one. v3 refs are named "a<n>" and never reused (`addRef` in
+/// V3.swift); the version 2 snapshot's are "e<n>".
 var refs: [String: AXUIElement] = [:]
 let maxNodes = 2_000
 let maxDepth = 12
@@ -224,7 +229,7 @@ func attribute(_ element: AXUIElement, _ name: String) -> AnyObject? {
 
 func snapshot() throws -> [String: Any] {
     try requireAccessibility()
-    refs = [:]
+    resetRefs()
     guard let front = NSWorkspace.shared.frontmostApplication else {
         return ["app": NSNull(), "nodes": []]
     }
@@ -271,25 +276,34 @@ func resolve(_ target: [String: Any]) throws -> (CGPoint, AXUIElement?) {
     switch target["by"] as? String {
     case "point":
         guard let x = target["x"] as? Double, let y = target["y"] as? Double else {
-            throw HelperError(code: "TARGET_NOT_FOUND", message: "point target without x and y")
+            throw HelperError(code: "TARGET_NOT_FOUND", message: "point target without x and y", detail: ["matches": 0])
         }
         return (CGPoint(x: x, y: y), nil)
     case "ref":
         guard let ref = target["ref"] as? String, let element = refs[ref], let rect = frame(of: element) else {
-            throw HelperError(code: "TARGET_NOT_FOUND", message: "ref is not in the last snapshot; take a new snapshot")
+            throw HelperError(code: "TARGET_NOT_FOUND", message: "ref is not in the last snapshot; take a new snapshot", detail: ["matches": 0])
         }
         return (CGPoint(x: rect.midX, y: rect.midY), element)
     case "window":
         guard let app = target["app"] as? String else {
-            throw HelperError(code: "TARGET_NOT_FOUND", message: "window target without app")
+            throw HelperError(code: "TARGET_NOT_FOUND", message: "window target without app", detail: ["matches": 0])
         }
         let window = try focusWindow(app, target["title"] as? String)
         guard let rect = frame(of: window) else {
-            throw HelperError(code: "TARGET_NOT_FOUND", message: "the window of \(app) has no frame")
+            throw HelperError(code: "TARGET_NOT_FOUND", message: "the window of \(app) has no frame", detail: ["matches": 0])
         }
         return (CGPoint(x: rect.midX, y: rect.midY), nil)
+    case "selector":
+        // Desk contract v3 (V3.swift): one element or TARGET_NOT_FOUND, and
+        // like every v3 lookup, never on a locked screen.
+        try requireUsableSession()
+        let element = try oneElement(target)
+        guard let rect = frame(of: element) else {
+            throw HelperError(code: "TARGET_NOT_FOUND", message: "the element has no position on the screen", detail: ["matches": 0])
+        }
+        return (CGPoint(x: rect.midX, y: rect.midY), element)
     default:
-        throw HelperError(code: "TARGET_NOT_FOUND", message: "unknown target")
+        throw HelperError(code: "TARGET_NOT_FOUND", message: "unknown target", detail: ["matches": 0])
     }
 }
 
@@ -297,7 +311,7 @@ func resolve(_ target: [String: Any]) throws -> (CGPoint, AXUIElement?) {
 func focusWindow(_ name: String, _ title: String?) throws -> AXUIElement {
     try requireAccessibility()
     guard let app = findApp(name) else {
-        throw HelperError(code: "TARGET_NOT_FOUND", message: "\(name) is not running")
+        throw HelperError(code: "TARGET_NOT_FOUND", message: "\(name) is not running", detail: ["matches": 0])
     }
     app.activate()
     let axApp = AXUIElementCreateApplication(app.processIdentifier)
@@ -307,7 +321,7 @@ func focusWindow(_ name: String, _ title: String?) throws -> AXUIElement {
         return ((attribute(window, kAXTitleAttribute) as? String) ?? "").localizedCaseInsensitiveContains(title)
     }
     guard let window = match else {
-        throw HelperError(code: "TARGET_NOT_FOUND", message: "no window of \(name)\(title.map { " titled \($0)" } ?? "")")
+        throw HelperError(code: "TARGET_NOT_FOUND", message: "no window of \(name)\(title.map { " titled \($0)" } ?? "")", detail: ["matches": 0])
     }
     AXUIElementPerformAction(window, kAXRaiseAction as CFString)
     return window
@@ -365,7 +379,7 @@ func typeText(_ text: String, target: [String: Any]?) throws {
     let units = Array(text.utf16)
     var index = 0
     while index < units.count {
-        if cancelled.contains(currentRequest) { throw HelperError(code: "CANCELLED", message: "cancelled") }
+        if isCancelled(currentRequest) { throw HelperError(code: "CANCELLED", message: "cancelled") }
         let chunk = Array(units[index..<min(index + 20, units.count)])
         for keyDown in [true, false] {
             let event = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: keyDown)
@@ -540,8 +554,31 @@ func installKillHotkey() {
 
 // MARK: - Dispatch
 
+/// Requests the plugin cancelled. Written by the reader thread as soon as a
+/// cancel arrives (not queued behind the request it cancels), read by the
+/// work queue between steps.
 var cancelled = Set<Int>()
+let cancelLock = NSLock()
 var currentRequest = 0
+
+func markCancelled(_ id: Int) {
+    cancelLock.lock()
+    cancelled.insert(id)
+    cancelLock.unlock()
+}
+
+func isCancelled(_ id: Int) -> Bool {
+    cancelLock.lock()
+    defer { cancelLock.unlock() }
+    return cancelled.contains(id)
+}
+
+/// Forget a cancel once its request is done. True when it was cancelled.
+func clearCancelled(_ id: Int) -> Bool {
+    cancelLock.lock()
+    defer { cancelLock.unlock() }
+    return cancelled.remove(id) != nil
+}
 let work = DispatchQueue(label: "vibe.desk.helper")
 
 func onMain<T>(_ body: () throws -> T) throws -> T {
@@ -589,14 +626,19 @@ func handle(_ id: Int, _ method: String, _ params: [String: Any]) {
             }
             result = nil
         default:
-            throw HelperError(code: "UNSUPPORTED", message: "unknown method \(method)")
+            // Desk contract v3 (V3.swift).
+            guard let v3 = try handleV3(method, params) else {
+                throw HelperError(code: "UNSUPPORTED", message: "unknown method \(method)")
+            }
+            result = v3
         }
-        if cancelled.remove(id) != nil { return }
+        if clearCancelled(id) { return }
         reply(id, .success(result))
     } catch let error as HelperError {
-        if cancelled.remove(id) != nil { return }
+        if clearCancelled(id) { return }
         reply(id, .failure(error))
     } catch {
+        if clearCancelled(id) { return }
         reply(id, .failure(HelperError(code: "HELPER_FAILED", message: error.localizedDescription)))
     }
 }
@@ -610,11 +652,13 @@ func readLoop(_ reader: LineReader) {
         let params = (object["params"] as? [String: Any]) ?? [:]
         if method == "shutdown" { exit(0) }
         if method == "cancel" {
-            if let target = params["target"] as? Int { work.async { cancelled.insert(target) } }
+            if let target = params["target"] as? Int { markCancelled(target) }
             continue
         }
         work.async {
             currentRequest = id
+            // Cancelled while it waited its turn: never act on it late.
+            if clearCancelled(id) { return }
             handle(id, method, params)
         }
     }

@@ -11,7 +11,10 @@
  *   - input and snapshots with the Accessibility API (AXUIElement, CGEvent);
  *   - screenshots with ScreenCaptureKit;
  *   - the "Steward in control" indicator (menu bar item and screen border);
- *   - the macOS permission prompts (Accessibility, Screen Recording).
+ *   - the macOS permission prompts (Accessibility, Screen Recording);
+ *   - desk contract v3 (P2-05m, `v3.ts`): `ax` selectors, find, get, the AX
+ *     actions (AXPress, AXValue), windows, open and close app, highlight,
+ *     tree snapshots and the session report.
  *
  * The macOS calls run in "bin/VibeControls Desk Helper.app", a Swift app
  * shipped in the package (`native/DeskHelper`). It is opened through
@@ -217,10 +220,19 @@ export default createPlugin;
 
 export {
   MAC_ACTIONS,
+  MAC_V2_ACTIONS,
   MacDeskBackend,
   permissionMessage,
   REQUIRED_PERMISSIONS,
 } from "./backend.js";
+export {
+  MAC_SELECTOR_PLATFORMS,
+  MAC_TARGET_KINDS,
+  MAC_V3_ACTIONS,
+  MAC_V3_LIMITS,
+  type MacTreeNode,
+  type MacV3Action,
+} from "./v3.js";
 export {
   createHelperBridge,
   type HelperProcess,
@@ -238,5 +250,7 @@ export {
   MacNativeError,
   type MacPermission,
   type MacPermissions,
+  MAC_V3_METHODS,
+  type MacV3Method,
   type RequestPermissionsOptions,
 } from "./native.js";
