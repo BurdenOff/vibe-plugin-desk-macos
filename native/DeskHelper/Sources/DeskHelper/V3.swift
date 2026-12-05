@@ -876,11 +876,12 @@ func select(_ params: [String: Any]) throws -> Any? {
         do {
             try requireElementInScope(menuItem)
             try requireNotAppleMenu(menuItem)
+            // Cancelled at the last moment (BOFF-18393): the press throws, and the menu is closed.
+            try perform(menuItem, kAXPressAction)
         } catch {
             closeMenu()
             throw error
         }
-        try perform(menuItem, kAXPressAction)
     default:
         guard let row = namedItem(element, item) else { throw notFound("no item '\(item)' in the \(roleOf(element))") }
         try requireElementInScope(row)
@@ -1117,7 +1118,12 @@ func windowState(_ params: [String: Any]) throws -> [String: Any] {
     case "normal":
         if boolAttribute(window, kAXMinimizedAttribute) == true { try setAttribute(window, kAXMinimizedAttribute, kCFBooleanFalse) }
         if boolAttribute(window, "AXFullScreen") == true { try setAttribute(window, "AXFullScreen", kCFBooleanFalse) }
-        if let rect = restoreFrames.removeValue(forKey: key) { try setFrame(window, rect) }
+        // The saved frame is forgotten only once the restore succeeded, so a cancelled
+        // restore can be asked again (BOFF-18393).
+        if let rect = restoreFrames[key] {
+            try setFrame(window, rect)
+            restoreFrames.removeValue(forKey: key)
+        }
     default:
         throw unsupported("unknown window state '\(wanted)'")
     }
