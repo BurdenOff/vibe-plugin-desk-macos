@@ -73,6 +73,10 @@ describe("app scope on the macOS desk (BOFF-18648)", () => {
 
   test("readAppScope reads, normalises and bounds the scope", () => {
     expect(readAppScope({})).toBeUndefined();
+    // The desk meta keeps names of up to 256 characters.
+    expect(readAppScope({ appScope: { apps: ["x".repeat(256)] } })).toEqual([
+      "x".repeat(256),
+    ]);
     expect(
       readAppScope({ appScope: { apps: [" Safari ", "", "com.apple.Notes"] } }),
     ).toEqual(["safari", "com.apple.notes"]);
@@ -82,7 +86,7 @@ describe("app scope on the macOS desk (BOFF-18648)", () => {
       {},
       { apps: "safari" },
       { apps: [1] },
-      { apps: ["x".repeat(201)] },
+      { apps: ["x".repeat(257)] },
       { apps: Array.from({ length: 65 }, (_, i) => `a${i}`) },
     ]) {
       expect(readAppScope({ appScope })).toBeNull();
