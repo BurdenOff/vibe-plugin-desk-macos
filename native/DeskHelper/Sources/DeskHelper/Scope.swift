@@ -102,9 +102,14 @@ func requireAppNameInScope(_ name: String?) throws {
     guard let scope = appScope else { return }
     let wanted = (name ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     let bare = wanted.hasSuffix(".app") ? String(wanted.dropLast(4)) : wanted
-    if bare.isEmpty || !(scope.contains(wanted) || scope.contains(bare)) {
-        throw notOnAllowList(name ?? "")
+    if bare.isEmpty { throw notOnAllowList(name ?? "") }
+    if scope.contains(wanted) || scope.contains(bare) { return }
+    // A running app approved by its name may be asked for by its bundle id
+    // and the other way round (a selector `find` returns the bundle id).
+    let running = NSWorkspace.shared.runningApplications.filter { app in
+        app.bundleIdentifier?.lowercased() == wanted || app.localizedName?.lowercased() == wanted
     }
+    if !running.contains(where: { appInScope($0) }) { throw notOnAllowList(name ?? "") }
 }
 
 /// A window on screen as the window server lists it: its owner and frame, in
@@ -137,11 +142,61 @@ func ownerAt(_ point: CGPoint, _ windows: [ScreenWindow]) -> pid_t {
     windows.first { $0.bounds.contains(point) }?.pid ?? 0
 }
 
-/// With a scope, refuse unless the window on top at the point belongs to an approved app.
+/// Whether the element lies in the Apple menu (the first item of an app's
+/// menu bar), whose items open System Settings, the App Store and Force
+/// Quit, or log out: under an app scope it is left out and refused, like the
+/// system shortcuts (BOFF-18641).
+func inAppleMenu(_ element: AXUIElement) -> Bool {
+    var current: AXUIElement? = element
+    for _ in 0..<24 {
+        guard let node = current else { return false }
+        guard let parentObject = attribute(node, kAXParentAttribute) else { return false }
+        // kAXParentAttribute always holds an AXUIElement.
+        let parent = parentObject as! AXUIElement
+        if roleOf(node) == "AXMenuBarItem" && roleOf(parent) == "AXMenuBar" {
+            return children(parent).first.map { CFEqual($0, node) } ?? false
+        }
+        current = parent
+    }
+    return false
+}
+
+/// With a scope, refuse an element in the Apple menu.
+func requireNotAppleMenu(_ element: AXUIElement) throws {
+    if appScope != nil && inAppleMenu(element) {
+        throw HelperError(code: "LOCAL_CONSENT_OFF", message: "the Apple menu opens system apps and settings; a Steward may not use it")
+    }
+}
+
+/// The children a scoped walk visits: an app's menu bar without the Apple menu.
+func scopedChildren(_ element: AXUIElement, _ kids: [AXUIElement]) -> [AXUIElement] {
+    guard appScope != nil, roleOf(element) == "AXMenuBar" else { return kids }
+    return Array(kids.dropFirst())
+}
+
+/// The process of the window a mouse-down at `point` would hit (AppKit's own
+/// hit test, which skips windows that ignore the mouse), 0 when none.
+func hitOwner(_ point: CGPoint) -> pid_t {
+    let number: Int = (try? onMain { () -> Int in
+        guard let primary = NSScreen.screens.first else { return 0 }
+        let flipped = NSPoint(x: point.x, y: primary.frame.height - point.y)
+        return NSWindow.windowNumber(at: flipped, belowWindowWithWindowNumber: 0)
+    }) ?? 0
+    guard number > 0,
+          let list = CGWindowListCopyWindowInfo([.optionIncludingWindow], CGWindowID(number)) as? [[String: Any]],
+          let pid = (list.first?[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value else { return 0 }
+    return pid
+}
+
+/// With a scope, refuse unless the window that receives input at the point
+/// (by the hit test, and the window drawn on top there) belongs to an
+/// approved app.
 func requireScopeAt(_ point: CGPoint) throws {
     guard appScope != nil else { return }
-    let pid = ownerAt(point, screenWindows())
-    if !pidInScope(pid) { throw notOnAllowList(scopeLabel(pid)) }
+    let hit = hitOwner(point)
+    if !pidInScope(hit) { throw notOnAllowList(scopeLabel(hit)) }
+    let top = ownerAt(point, screenWindows())
+    if !pidInScope(top) { throw notOnAllowList(scopeLabel(top)) }
 }
 
 /// Whether an element of process `pid` at `rect` may show under the scope:
@@ -187,11 +242,11 @@ func requireSameFront(_ pid: pid_t) throws {
 /// cannot plant an app bundle for a Steward to start.
 let scopedApplicationFolders = ["/Applications", "/System/Applications", "/System/Library/CoreServices"]
 
-/// Under a scope: `open_app` starts only an approved app (by its bundle id,
-/// name or file name) that lives in a system application folder and whose
-/// code signature is intact and issued by Apple or a Developer ID (Apple's
-/// "anchor apple generic"), so a bundle an approved app wrote or changed,
-/// even in /Applications, is never started.
+/// Under a scope: `open_app` starts only an approved app (by its bundle id or
+/// name) that lives in a system application folder and whose code signature
+/// is intact and made by Apple, a Developer ID or the Mac App Store, so a
+/// bundle an approved app wrote or changed, even in /Applications, is never
+/// started.
 func requireScopedApplication(_ url: URL, _ bundle: Bundle) throws {
     guard let scope = appScope else { return }
     let path = url.resolvingSymlinksInPath().standardizedFileURL.path
@@ -203,11 +258,11 @@ func requireScopedApplication(_ url: URL, _ bundle: Bundle) throws {
             detail: ["reason": "user_writable_program"]
         )
     }
+    // The app's own identity, never the file name it was found by.
     let names = [
         bundle.bundleIdentifier,
         bundle.object(forInfoDictionaryKey: "CFBundleName") as? String,
         bundle.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String,
-        url.deletingPathExtension().lastPathComponent,
     ].compactMap { $0?.lowercased() }
     if !names.contains(where: { scope.contains($0) }) {
         throw notOnAllowList(url.deletingPathExtension().lastPathComponent)
@@ -221,13 +276,18 @@ func requireScopedApplication(_ url: URL, _ bundle: Bundle) throws {
     }
 }
 
+/// Apple's own code, or code signed with a Developer ID Application or Mac
+/// App Store certificate (not a development certificate).
+let releaseSigningRequirement =
+    "anchor apple or (anchor apple generic and (certificate leaf[field.1.2.840.113635.100.6.1.13] or certificate leaf[field.1.2.840.113635.100.6.1.9]))"
+
 /// Whether the bundle's code signature is valid (sealed resources included)
-/// and satisfies "anchor apple generic".
+/// and was made by Apple, a Developer ID or the Mac App Store.
 func signedByAppleOrDeveloperId(_ url: URL) -> Bool {
     var code: SecStaticCode?
     guard SecStaticCodeCreateWithPath(url as CFURL, [], &code) == errSecSuccess, let code else { return false }
     var requirement: SecRequirement?
-    guard SecRequirementCreateWithString("anchor apple generic" as CFString, [], &requirement) == errSecSuccess,
+    guard SecRequirementCreateWithString(releaseSigningRequirement as CFString, [], &requirement) == errSecSuccess,
           let requirement else { return false }
     return SecStaticCodeCheckValidity(code, [], requirement) == errSecSuccess
 }

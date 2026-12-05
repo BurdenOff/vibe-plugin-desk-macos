@@ -247,9 +247,9 @@ func snapshot() throws -> [String: Any] {
     func walk(_ element: AXUIElement, _ depth: Int) -> [[String: Any]] {
         if count >= maxNodes || depth > maxDepth || visited >= maxNodes * 4 { return [] }
         visited += 1
-        if let layers, depth > 0, !shownInScope(frame(of: element), front.processIdentifier, layers) {
+        if let layers, depth > 0, !shownInScope(frame(of: element), pidOf(element), layers) {
             let children = (attribute(element, kAXChildrenAttribute) as? [AXUIElement]) ?? []
-            return children.flatMap { walk($0, depth + 1) }
+            return scopedChildren(element, children).flatMap { walk($0, depth + 1) }
         }
         count += 1
         let ref = "e\(count)"
@@ -266,7 +266,7 @@ func snapshot() throws -> [String: Any] {
             node["value"] = String(value.prefix(2_000))
         }
         if let children = attribute(element, kAXChildrenAttribute) as? [AXUIElement] {
-            let mapped = children.flatMap { walk($0, depth + 1) }
+            let mapped = scopedChildren(element, children).flatMap { walk($0, depth + 1) }
             if !mapped.isEmpty { node["children"] = mapped }
         }
         return [node]
@@ -308,6 +308,7 @@ func resolve(_ target: [String: Any]) throws -> (CGPoint, AXUIElement?) {
             throw HelperError(code: "TARGET_NOT_FOUND", message: "ref is not in the last snapshot; take a new snapshot", detail: ["matches": 0])
         }
         try requireElementInScope(element)
+        try requireNotAppleMenu(element)
         return (CGPoint(x: rect.midX, y: rect.midY), element)
     case "window":
         guard let app = target["app"] as? String else {
@@ -456,7 +457,9 @@ func pressKeys(_ keys: [String]) throws {
         else { throw HelperError(code: "UNSUPPORTED", message: "unknown key '\(key)'") }
     }
     // With an app scope the keys go only to the approved app in front
-    // (BOFF-18648); the plugin refused system shortcuts before this.
+    // (BOFF-18648); the plugin refused system shortcuts before this. When
+    // the app in front changes part way, the modifiers are still released.
+    defer { if !flags.isEmpty { releaseModifiers() } }
     let frontApp = try requireFrontInScope(wait: 0)
     for code in codes {
         try requireSameFront(frontApp)
@@ -465,7 +468,6 @@ func pressKeys(_ keys: [String]) throws {
             post(event, flags: flags)
         }
     }
-    if !flags.isEmpty { releaseModifiers() }
 }
 
 func scroll(_ target: [String: Any]?, dx: Int32, dy: Int32) throws {

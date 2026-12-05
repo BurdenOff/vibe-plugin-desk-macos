@@ -561,6 +561,9 @@ func resolveSelector(_ target: [String: Any]) throws -> [AXUIElement] {
         current = next
         if current.isEmpty { break }
     }
+    // Under an app scope an element another process provides (a web view's
+    // remote accessibility children) is never returned (BOFF-18648).
+    if appScope != nil { current = current.filter { pidInScope(pidOf($0)) } }
     return current
 }
 
@@ -600,6 +603,8 @@ func elementsFor(_ target: [String: Any]) throws -> [AXUIElement] {
 /// Exactly one element, or TARGET_NOT_FOUND with the count and candidates.
 func oneElement(_ target: [String: Any]) throws -> AXUIElement {
     let found = try elementsFor(target)
+    // Under an app scope the Apple menu is out of reach (BOFF-18648).
+    for element in found { try requireNotAppleMenu(element) }
     if found.count == 1 { return found[0] }
     if found.isEmpty { throw notFound("no element matches the target") }
     throw notFound(
@@ -620,6 +625,7 @@ func find(_ params: [String: Any]) throws -> [String: Any] {
     try v3Prepare()
     let found = try elementsFor(try targetParam(params))
     let limit = min(Swift.max((params["max"] as? Int) ?? 10, 1), v3MaxFind)
+    for element in found.prefix(limit) { try requireNotAppleMenu(element) }
     // Refs are valid until the next snapshot or find.
     resetRefs()
     return ["matches": found.prefix(limit).map { matchDict($0, withSelector: true) }, "truncated": found.count > limit]
@@ -1199,7 +1205,7 @@ func treeSnapshot(_ params: [String: Any]) throws -> [String: Any] {
         visited += 1
         if let layers, !shownInScope(frame(of: element), pidOf(element), layers) {
             if depth < maxDepth {
-                for child in children(element).reversed() { stack.append((child, depth + 1, parent)) }
+                for child in scopedChildren(element, children(element)).reversed() { stack.append((child, depth + 1, parent)) }
             }
             continue
         }
@@ -1208,7 +1214,7 @@ func treeSnapshot(_ params: [String: Any]) throws -> [String: Any] {
         if let parent { node["parentRef"] = parent }
         if !names.isEmpty { node["attributes"] = attributesDict(element, names) }
         nodes.append(node)
-        let kids = children(element)
+        let kids = scopedChildren(element, children(element))
         if depth >= maxDepth {
             if !kids.isEmpty { truncated = true }
             continue
