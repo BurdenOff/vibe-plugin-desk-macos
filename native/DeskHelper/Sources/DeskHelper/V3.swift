@@ -856,14 +856,27 @@ func select(_ params: [String: Any]) throws -> Any? {
             if menuItem != nil { break }
             Thread.sleep(forTimeInterval: 0.05)
         }
-        guard let menuItem else {
-            // Close the menu that was opened, so nothing is left on the screen.
+        // Close the menu that was opened, so nothing is left on the screen.
+        let closeMenu = {
             if let menu = children(element).first(where: { roleOf($0) == "AXMenu" }) { _ = AXUIElementPerformAction(menu, kAXCancelAction as CFString) }
+        }
+        guard let menuItem else {
+            closeMenu()
             throw notFound("no item '\(item)' in the menu")
+        }
+        // The item that gets the press must itself be in scope (BOFF-18648).
+        do {
+            try requireElementInScope(menuItem)
+            try requireNotAppleMenu(menuItem)
+        } catch {
+            closeMenu()
+            throw error
         }
         try perform(menuItem, kAXPressAction)
     default:
         guard let row = namedItem(element, item) else { throw notFound("no item '\(item)' in the \(roleOf(element))") }
+        try requireElementInScope(row)
+        try requireNotAppleMenu(row)
         var settable: DarwinBoolean = false
         if AXUIElementIsAttributeSettable(row, kAXSelectedAttribute as CFString, &settable) == .success, settable.boolValue {
             try setAttribute(row, kAXSelectedAttribute, kCFBooleanTrue)
@@ -1224,7 +1237,10 @@ func treeSnapshot(_ params: [String: Any]) throws -> [String: Any] {
         for child in kids.reversed() { stack.append((child, depth + 1, ref)) }
     }
     var result: [String: Any] = ["format": "desk-tree-v1", "nodes": nodes, "truncated": truncated]
-    if let window { result["window"] = windowDict(window.0, window.1) }
+    // Under an app scope a window that another app covers is not described.
+    if let window, layers == nil || shownInScope(frame(of: window.0), pidOf(window.0), layers ?? []) {
+        result["window"] = windowDict(window.0, window.1)
+    }
     return result
 }
 

@@ -225,7 +225,10 @@ func requireFrontInScope(wait: TimeInterval, wanted: pid_t = 0) throws -> pid_t 
     while true {
         let pid = frontPid()
         if pidInScope(pid) && (wanted == 0 || pid == wanted) { return pid }
-        if Date() >= deadline { throw notOnAllowList(scopeLabel(pid)) }
+        if Date() >= deadline {
+            if pidInScope(pid) { throw frontChanged("the target's app did not come to the front; nothing was typed") }
+            throw notOnAllowList(scopeLabel(pid))
+        }
         Thread.sleep(forTimeInterval: 0.025)
     }
 }
@@ -234,7 +237,14 @@ func requireFrontInScope(wait: TimeInterval, wanted: pid_t = 0) throws -> pid_t 
 func requireSameFront(_ pid: pid_t) throws {
     guard appScope != nil else { return }
     let now = frontPid()
-    if now != pid || !pidInScope(now) { throw notOnAllowList(scopeLabel(now)) }
+    if !pidInScope(now) { throw notOnAllowList(scopeLabel(now)) }
+    if now != pid { throw frontChanged("the app in front changed; nothing more was sent") }
+}
+
+/// The input stopped because the app in front changed to another approved
+/// app: not an allow-list refusal, so the meta does not audit it as one.
+func frontChanged(_ message: String) -> HelperError {
+    HelperError(code: "LOCAL_CONSENT_OFF", message: message)
 }
 
 /// The folders an app may be started from under a scope: only an
@@ -289,5 +299,7 @@ func signedByAppleOrDeveloperId(_ url: URL) -> Bool {
     var requirement: SecRequirement?
     guard SecRequirementCreateWithString(releaseSigningRequirement as CFString, [], &requirement) == errSecSuccess,
           let requirement else { return false }
-    return SecStaticCodeCheckValidity(code, [], requirement) == errSecSuccess
+    // Every architecture and all nested code (frameworks, helpers), strictly.
+    let flags = SecCSFlags(rawValue: UInt32(kSecCSCheckAllArchitectures) | UInt32(kSecCSCheckNestedCode) | UInt32(kSecCSStrictValidate))
+    return SecStaticCodeCheckValidity(code, flags, requirement) == errSecSuccess
 }

@@ -9,7 +9,7 @@
 //
 // Transport. Started with `--socket <path> --token <token>`, the helper
 // connects to the plugin's Unix socket at <path>, sends one hello line,
-// `{"hello":{"token":"<token>","pid":<pid>,"protocol":1}}`, and then speaks
+// `{"hello":{"token":"<token>","pid":<pid>,"protocol":2}}`, and then speaks
 // the protocol over that socket. Without `--socket` it speaks it on
 // stdin/stdout (development). Either way it reads one JSON request per line
 // and answers one JSON line per request (protocol: src/native.ts). It also
@@ -405,6 +405,11 @@ func typeText(_ text: String, target: [String: Any]?) throws {
     if let target {
         let (point, element) = try resolve(target)
         wanted = targetPid(point, element)
+        // A window target names its app: wait for that app, not whatever
+        // covers the window's centre.
+        if appScope != nil, (target["by"] as? String) == "window", let name = target["app"] as? String, let app = findApp(name) {
+            wanted = app.processIdentifier
+        }
         if let element {
             AXUIElementSetAttributeValue(element, kAXFocusedAttribute as CFString, kCFBooleanTrue)
         }
@@ -750,7 +755,9 @@ if let socketPath = argument("--socket") {
     }
     inputFd = fd
     outputFd = fd
-    emit(["hello": ["token": argument("--token") ?? "", "pid": Int(getpid()), "protocol": 1]])
+    // Protocol 2 (BOFF-18648): the helper holds a request's "appScope". The
+    // plugin refuses an older helper, which would ignore the scope.
+    emit(["hello": ["token": argument("--token") ?? "", "pid": Int(getpid()), "protocol": 2]])
 }
 
 let app = NSApplication.shared
