@@ -84,6 +84,7 @@ const ERROR_CODES: ReadonlySet<MacNativeErrorCode> = new Set([
   "DESK_UNAVAILABLE",
   "UNSUPPORTED_ON_DESK",
   "TIMEOUT",
+  "LOCAL_CONSENT_OFF",
 ]);
 
 type Json = Record<string, unknown>;
@@ -352,8 +353,12 @@ export function createHelperBridge(
         timer,
       });
       signal?.addEventListener("abort", onAbort, { once: true });
+      // The app scope travels with the request it holds for (BOFF-18648).
+      const sent = options.appScope
+        ? { ...params, appScope: { apps: [...options.appScope] } }
+        : params;
       try {
-        child.write(`${JSON.stringify({ id, method, params })}\n`);
+        child.write(`${JSON.stringify({ id, method, params: sent })}\n`);
       } catch {
         pending.delete(id);
         clearTimeout(timer);

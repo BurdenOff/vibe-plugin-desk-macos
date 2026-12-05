@@ -209,7 +209,8 @@ func findApp(_ name: String) -> NSRunningApplication? {
     let wanted = name.lowercased()
     return NSWorkspace.shared.runningApplications.first { app in
         app.activationPolicy == .regular &&
-            ((app.localizedName?.lowercased() == wanted) || (app.bundleIdentifier?.lowercased() == wanted))
+            ((app.localizedName?.lowercased() == wanted) || (app.bundleIdentifier?.lowercased() == wanted)) &&
+            appInScope(app)
     }
 }
 
@@ -233,10 +234,23 @@ func snapshot() throws -> [String: Any] {
     guard let front = NSWorkspace.shared.frontmostApplication else {
         return ["app": NSNull(), "nodes": []]
     }
+    // With an app scope (BOFF-18648) the app in front must be approved, and
+    // its elements that another app's window covers are left out: their
+    // children move up to the nearest element that is kept.
+    if appScope != nil { try requirePidInScope(front.processIdentifier) }
+    let layers = appScope != nil ? screenWindows() : nil
     let root = AXUIElementCreateApplication(front.processIdentifier)
     var count = 0
-    func walk(_ element: AXUIElement, _ depth: Int) -> [String: Any]? {
-        if count >= maxNodes || depth > maxDepth { return nil }
+    var visited = 0
+    /// The node for `element`, or under a scope, when another app's window
+    /// covers it, its children's nodes in its place.
+    func walk(_ element: AXUIElement, _ depth: Int) -> [[String: Any]] {
+        if count >= maxNodes || depth > maxDepth || visited >= maxNodes * 4 { return [] }
+        visited += 1
+        if let layers, depth > 0, !shownInScope(frame(of: element), front.processIdentifier, layers) {
+            let children = (attribute(element, kAXChildrenAttribute) as? [AXUIElement]) ?? []
+            return children.flatMap { walk($0, depth + 1) }
+        }
         count += 1
         let ref = "e\(count)"
         refs[ref] = element
@@ -252,12 +266,12 @@ func snapshot() throws -> [String: Any] {
             node["value"] = String(value.prefix(2_000))
         }
         if let children = attribute(element, kAXChildrenAttribute) as? [AXUIElement] {
-            let mapped = children.compactMap { walk($0, depth + 1) }
+            let mapped = children.flatMap { walk($0, depth + 1) }
             if !mapped.isEmpty { node["children"] = mapped }
         }
-        return node
+        return [node]
     }
-    let nodes = walk(root, 0).map { [$0] } ?? []
+    let nodes = walk(root, 0)
     return ["app": appInfo(front), "nodes": nodes]
 }
 
@@ -278,16 +292,20 @@ func resolve(_ target: [String: Any]) throws -> (CGPoint, AXUIElement?) {
         guard let x = target["x"] as? Double, let y = target["y"] as? Double else {
             throw HelperError(code: "TARGET_NOT_FOUND", message: "point target without x and y", detail: ["matches": 0])
         }
+        // With an app scope, refused before the pointer moves (BOFF-18648).
+        try requireScopeAt(CGPoint(x: x, y: y))
         return (CGPoint(x: x, y: y), nil)
     case "ref":
         guard let ref = target["ref"] as? String, let element = refs[ref], let rect = frame(of: element) else {
             throw HelperError(code: "TARGET_NOT_FOUND", message: "ref is not in the last snapshot; take a new snapshot", detail: ["matches": 0])
         }
+        try requireElementInScope(element)
         return (CGPoint(x: rect.midX, y: rect.midY), element)
     case "window":
         guard let app = target["app"] as? String else {
             throw HelperError(code: "TARGET_NOT_FOUND", message: "window target without app", detail: ["matches": 0])
         }
+        try requireAppNameInScope(app)
         let window = try focusWindow(app, target["title"] as? String)
         guard let rect = frame(of: window) else {
             throw HelperError(code: "TARGET_NOT_FOUND", message: "the window of \(app) has no frame", detail: ["matches": 0])
@@ -310,6 +328,7 @@ func resolve(_ target: [String: Any]) throws -> (CGPoint, AXUIElement?) {
 @discardableResult
 func focusWindow(_ name: String, _ title: String?) throws -> AXUIElement {
     try requireAccessibility()
+    try requireAppNameInScope(name)
     guard let app = findApp(name) else {
         throw HelperError(code: "TARGET_NOT_FOUND", message: "\(name) is not running", detail: ["matches": 0])
     }
@@ -355,6 +374,8 @@ func click(_ target: [String: Any], button: String, count: Int) throws {
        AXUIElementPerformAction(element, kAXPressAction as CFString) == .success {
         return
     }
+    // The window that receives the click, checked right before it (BOFF-18648).
+    try requireScopeAt(point)
     let down: CGEventType = button == "right" ? .rightMouseDown : .leftMouseDown
     let up: CGEventType = button == "right" ? .rightMouseUp : .leftMouseUp
     let mouseButton: CGMouseButton = button == "right" ? .right : .left
@@ -375,18 +396,24 @@ func typeText(_ text: String, target: [String: Any]?) throws {
             AXUIElementSetAttributeValue(element, kAXFocusedAttribute as CFString, kCFBooleanTrue)
         }
     }
+    // With an app scope the keystrokes go only to the approved app in front,
+    // and stop when that app changes (BOFF-18648). After focusing a target
+    // the app may take a moment to come forward.
+    let typingPid = try requireFrontInScope(wait: target != nil ? scopeFocusWait : 0)
     // CGEvent carries at most 20 UTF-16 units per event.
+    let step = appScope != nil ? scopedTypeChunk : 20
     let units = Array(text.utf16)
     var index = 0
     while index < units.count {
         if isCancelled(currentRequest) { throw HelperError(code: "CANCELLED", message: "cancelled") }
-        let chunk = Array(units[index..<min(index + 20, units.count)])
+        try requireSameFront(typingPid)
+        let chunk = Array(units[index..<min(index + step, units.count)])
         for keyDown in [true, false] {
             let event = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: keyDown)
             event?.keyboardSetUnicodeString(stringLength: chunk.count, unicodeString: chunk)
             post(event)
         }
-        index += 20
+        index += step
     }
 }
 
@@ -416,7 +443,11 @@ func pressKeys(_ keys: [String]) throws {
         else if let code = keyCodes[key] { codes.append(code) }
         else { throw HelperError(code: "UNSUPPORTED", message: "unknown key '\(key)'") }
     }
+    // With an app scope the keys go only to the approved app in front
+    // (BOFF-18648); the plugin refused system shortcuts before this.
+    let frontApp = try requireFrontInScope(wait: 0)
     for code in codes {
+        try requireSameFront(frontApp)
         for keyDown in [true, false] {
             let event = CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: keyDown)
             post(event, flags: flags)
@@ -430,6 +461,11 @@ func scroll(_ target: [String: Any]?, dx: Int32, dy: Int32) throws {
     if let target {
         let (point, _) = try resolve(target)
         post(CGEvent(mouseEventSource: source, mouseType: .mouseMoved, mouseCursorPosition: point, mouseButton: .left))
+        try requireScopeAt(point)
+    } else if appScope != nil {
+        // The wheel goes to the window under the pointer (BOFF-18648).
+        guard let pointer = CGEvent(source: nil)?.location else { throw notOnAllowList("none") }
+        try requireScopeAt(pointer)
     }
     post(CGEvent(scrollWheelEvent2Source: source, units: .pixel, wheelCount: 2, wheel1: -dy, wheel2: -dx, wheel3: 0))
 }
@@ -440,6 +476,7 @@ func screenshot() throws -> [String: Any] {
     if !CGPreflightScreenCaptureAccess() {
         throw HelperError(code: "PERMISSION_DENIED", message: "Screen Recording access is off", permission: "screenRecording")
     }
+    let scope = appScope
     let semaphore = DispatchSemaphore(value: 0)
     var output: Result<Data, HelperError> = .failure(HelperError(code: "HELPER_FAILED", message: "no screenshot"))
     Task {
@@ -450,9 +487,21 @@ func screenshot() throws -> [String: Any] {
             }
             // The indicator is ours: keep it out of what the Steward sees.
             let ownPid = ProcessInfo.processInfo.processIdentifier
-            let own = content.windows.filter { $0.owningApplication?.processID == ownPid }
-            let filter = SCContentFilter(display: display, excludingWindows: own)
+            let filter: SCContentFilter
+            if let scope {
+                // With an app scope (BOFF-18648) the image is composed of the
+                // approved apps' windows only, on black: other apps, the
+                // desktop and the indicator are never drawn into it.
+                let approved = content.applications.filter { app in
+                    app.processID != ownPid && (scope.contains(app.applicationName.lowercased()) || scope.contains(app.bundleIdentifier.lowercased()))
+                }
+                filter = SCContentFilter(display: display, including: approved, exceptingWindows: [])
+            } else {
+                let own = content.windows.filter { $0.owningApplication?.processID == ownPid }
+                filter = SCContentFilter(display: display, excludingWindows: own)
+            }
             let config = SCStreamConfiguration()
+            config.backgroundColor = CGColor.black
             config.width = display.width
             config.height = display.height
             config.showsCursor = true
@@ -587,7 +636,10 @@ func onMain<T>(_ body: () throws -> T) throws -> T {
 }
 
 func handle(_ id: Int, _ method: String, _ params: [String: Any]) {
+    defer { appScope = nil }
     do {
+        // The app scope holds for this request only (BOFF-18648).
+        appScope = try parseScope(params)
         let result: Any?
         switch method {
         case "permissions": result = permissionState()

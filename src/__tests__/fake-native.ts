@@ -52,6 +52,9 @@ export class FakeMacNative implements MacNativeBridge {
         : options.front;
   }
 
+  /** The app scope each call carried, in order (BOFF-18648). */
+  readonly scopes: Array<{ method: string; appScope?: readonly string[] }> = [];
+
   private async record<T>(
     method: string,
     args: unknown[],
@@ -59,6 +62,22 @@ export class FakeMacNative implements MacNativeBridge {
     value: () => T,
   ): Promise<T> {
     this.calls.push({ method, args });
+    this.scopes.push({
+      method,
+      ...(options?.appScope ? { appScope: options.appScope } : {}),
+    });
+    // The fake Mac shows Safari: a scope without it refuses as the helper
+    // does for a target outside the approved apps.
+    if (
+      options?.appScope &&
+      !options.appScope.includes("safari") &&
+      !options.appScope.includes("com.apple.safari")
+    ) {
+      throw new MacNativeError(
+        "LOCAL_CONSENT_OFF",
+        "app 'Safari' is not on the allow list",
+      );
+    }
     if (this.failNext?.method === method) {
       const { error } = this.failNext;
       this.failNext = null;
