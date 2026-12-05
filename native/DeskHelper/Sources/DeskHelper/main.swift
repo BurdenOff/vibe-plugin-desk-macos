@@ -285,6 +285,14 @@ func frame(of element: AXUIElement) -> CGRect? {
     return CGRect(origin: position, size: size)
 }
 
+/// The process a resolved target belongs to: its element's, else the owner
+/// of the window on top at its point (0 without a scope, where it is unused).
+func targetPid(_ point: CGPoint, _ element: AXUIElement?) -> pid_t {
+    guard appScope != nil else { return 0 }
+    if let element { return pidOf(element) }
+    return ownerAt(point, screenWindows())
+}
+
 /// The screen point a target resolves to, and the element when it is a ref.
 func resolve(_ target: [String: Any]) throws -> (CGPoint, AXUIElement?) {
     switch target["by"] as? String {
@@ -374,12 +382,14 @@ func click(_ target: [String: Any], button: String, count: Int) throws {
        AXUIElementPerformAction(element, kAXPressAction as CFString) == .success {
         return
     }
-    // The window that receives the click, checked right before it (BOFF-18648).
-    try requireScopeAt(point)
     let down: CGEventType = button == "right" ? .rightMouseDown : .leftMouseDown
     let up: CGEventType = button == "right" ? .rightMouseUp : .leftMouseUp
     let mouseButton: CGMouseButton = button == "right" ? .right : .left
     for clickState in 1...max(1, count) {
+        // The window that receives each click, checked right before it: a
+        // first click may close an approved window and uncover another app
+        // (BOFF-18648).
+        try requireScopeAt(point)
         for type in [down, up] {
             let event = CGEvent(mouseEventSource: source, mouseType: type, mouseCursorPosition: point, mouseButton: mouseButton)
             event?.setIntegerValueField(.mouseEventClickState, value: Int64(clickState))
@@ -390,16 +400,18 @@ func click(_ target: [String: Any], button: String, count: Int) throws {
 
 func typeText(_ text: String, target: [String: Any]?) throws {
     try requireAccessibility()
+    var wanted: pid_t = 0
     if let target {
-        let (_, element) = try resolve(target)
+        let (point, element) = try resolve(target)
+        wanted = targetPid(point, element)
         if let element {
             AXUIElementSetAttributeValue(element, kAXFocusedAttribute as CFString, kCFBooleanTrue)
         }
     }
     // With an app scope the keystrokes go only to the approved app in front,
     // and stop when that app changes (BOFF-18648). After focusing a target
-    // the app may take a moment to come forward.
-    let typingPid = try requireFrontInScope(wait: target != nil ? scopeFocusWait : 0)
+    // its own app may take a moment to come forward.
+    let typingPid = try requireFrontInScope(wait: target != nil ? scopeFocusWait : 0, wanted: wanted)
     // CGEvent carries at most 20 UTF-16 units per event.
     let step = appScope != nil ? scopedTypeChunk : 20
     let units = Array(text.utf16)
@@ -458,16 +470,24 @@ func pressKeys(_ keys: [String]) throws {
 
 func scroll(_ target: [String: Any]?, dx: Int32, dy: Int32) throws {
     try requireAccessibility()
+    // The wheel event is bound to the point it was checked at (BOFF-18648).
+    var at: CGPoint? = nil
     if let target {
         let (point, _) = try resolve(target)
-        post(CGEvent(mouseEventSource: source, mouseType: .mouseMoved, mouseCursorPosition: point, mouseButton: .left))
         try requireScopeAt(point)
+        post(CGEvent(mouseEventSource: source, mouseType: .mouseMoved, mouseCursorPosition: point, mouseButton: .left))
+        at = point
     } else if appScope != nil {
-        // The wheel goes to the window under the pointer (BOFF-18648).
+        // The wheel goes to the window under the pointer.
         guard let pointer = CGEvent(source: nil)?.location else { throw notOnAllowList("none") }
-        try requireScopeAt(pointer)
+        at = pointer
     }
-    post(CGEvent(scrollWheelEvent2Source: source, units: .pixel, wheelCount: 2, wheel1: -dy, wheel2: -dx, wheel3: 0))
+    let wheel = CGEvent(scrollWheelEvent2Source: source, units: .pixel, wheelCount: 2, wheel1: -dy, wheel2: -dx, wheel3: 0)
+    if let at {
+        wheel?.location = at
+        try requireScopeAt(at)
+    }
+    post(wheel)
 }
 
 // MARK: - Screenshot

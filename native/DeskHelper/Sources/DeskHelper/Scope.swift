@@ -26,6 +26,7 @@
 import AppKit
 import ApplicationServices
 import Foundation
+import Security
 
 /// The approved apps of the request being handled, lower-cased; nil without a scope.
 /// Requests run one at a time on the helper's work queue, so one value is enough.
@@ -160,12 +161,15 @@ func frontPid() -> pid_t {
 
 /// With a scope, the approved app in front that the following keystrokes may
 /// go to, waiting up to `wait` seconds for the focus to reach one. 0 without a scope.
-func requireFrontInScope(wait: TimeInterval) throws -> pid_t {
+/// When `wanted` is not 0 only that process counts as arrived: a targeted
+/// type never starts in the approved app that was in front before the
+/// target's app came forward.
+func requireFrontInScope(wait: TimeInterval, wanted: pid_t = 0) throws -> pid_t {
     guard appScope != nil else { return 0 }
     let deadline = Date().addingTimeInterval(wait)
     while true {
         let pid = frontPid()
-        if pidInScope(pid) { return pid }
+        if pidInScope(pid) && (wanted == 0 || pid == wanted) { return pid }
         if Date() >= deadline { throw notOnAllowList(scopeLabel(pid)) }
         Thread.sleep(forTimeInterval: 0.025)
     }
@@ -184,7 +188,10 @@ func requireSameFront(_ pid: pid_t) throws {
 let scopedApplicationFolders = ["/Applications", "/System/Applications", "/System/Library/CoreServices"]
 
 /// Under a scope: `open_app` starts only an approved app (by its bundle id,
-/// name or file name) that lives in a system application folder.
+/// name or file name) that lives in a system application folder and whose
+/// code signature is intact and issued by Apple or a Developer ID (Apple's
+/// "anchor apple generic"), so a bundle an approved app wrote or changed,
+/// even in /Applications, is never started.
 func requireScopedApplication(_ url: URL, _ bundle: Bundle) throws {
     guard let scope = appScope else { return }
     let path = url.resolvingSymlinksInPath().standardizedFileURL.path
@@ -205,4 +212,22 @@ func requireScopedApplication(_ url: URL, _ bundle: Bundle) throws {
     if !names.contains(where: { scope.contains($0) }) {
         throw notOnAllowList(url.deletingPathExtension().lastPathComponent)
     }
+    if !signedByAppleOrDeveloperId(url) {
+        throw HelperError(
+            code: "LOCAL_CONSENT_OFF",
+            message: "\(url.lastPathComponent) has no intact Apple or Developer ID signature, so a Steward may not start it; start it yourself",
+            detail: ["reason": "unsigned_program"]
+        )
+    }
+}
+
+/// Whether the bundle's code signature is valid (sealed resources included)
+/// and satisfies "anchor apple generic".
+func signedByAppleOrDeveloperId(_ url: URL) -> Bool {
+    var code: SecStaticCode?
+    guard SecStaticCodeCreateWithPath(url as CFURL, [], &code) == errSecSuccess, let code else { return false }
+    var requirement: SecRequirement?
+    guard SecRequirementCreateWithString("anchor apple generic" as CFString, [], &requirement) == errSecSuccess,
+          let requirement else { return false }
+    return SecStaticCodeCheckValidity(code, [], requirement) == errSecSuccess
 }

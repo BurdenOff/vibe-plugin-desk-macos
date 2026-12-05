@@ -534,8 +534,10 @@ func resolveSelector(_ target: [String: Any]) throws -> [AXUIElement] {
         try requireAppNameInScope(name)
         apps = regularApps(matching: name)
     } else {
-        if let front = NSWorkspace.shared.frontmostApplication { try requirePidInScope(front.processIdentifier) }
-        apps = NSWorkspace.shared.frontmostApplication.map { [$0] } ?? []
+        // One read of the app in front: the app checked is the app searched.
+        let front = NSWorkspace.shared.frontmostApplication
+        if let front { try requirePidInScope(front.processIdentifier) }
+        apps = front.map { [$0] } ?? []
     }
     let conditions = (target["window"] as? [String: Any]) ?? [:]
     var current: [AXUIElement] = []
