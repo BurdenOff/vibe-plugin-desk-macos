@@ -432,12 +432,14 @@ export function targetArg(target: DeskTarget): Json {
   }
 }
 
-const call = (
+const callHelper = (
   native: MacNativeBridge,
   method: MacV3Method,
   params: Json,
   signal: AbortSignal,
-): Promise<unknown> => native.v3(method, params, { signal });
+  appScope?: readonly string[],
+): Promise<unknown> =>
+  native.v3(method, params, appScope ? { signal, appScope } : { signal });
 
 /**
  * Run one v3 action (or a snapshot with options) on the helper and read the
@@ -447,7 +449,15 @@ export async function runV3(
   native: MacNativeBridge,
   action: MacV3Action | DeskSnapshotAction,
   signal: AbortSignal,
+  appScope?: readonly string[],
 ): Promise<DeskBackendResult> {
+  const call = (
+    nativeBridge: MacNativeBridge,
+    method: MacV3Method,
+    params: Json,
+    abort: AbortSignal,
+  ): Promise<unknown> =>
+    callHelper(nativeBridge, method, params, abort, appScope);
   switch (action.type) {
     case "snapshot": {
       const scope = action.scope;

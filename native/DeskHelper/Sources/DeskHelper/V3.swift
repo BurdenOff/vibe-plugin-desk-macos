@@ -314,7 +314,8 @@ func selectorFor(_ element: AXUIElement) -> [String: Any]? {
         guard let parentObject = attribute(current, kAXParentAttribute) else { return nil }
         // kAXParentAttribute always holds an AXUIElement.
         let parent = parentObject as! AXUIElement
-        path.insert(selectorNode(for: current, among: children(parent)), at: 0)
+        let siblings = children(parent).filter { appScope == nil || pidInScope(pidOf($0)) }
+        path.insert(selectorNode(for: current, among: siblings), at: 0)
         if roleOf(parent) == "AXWindow" {
             var selector: [String: Any] = ["by": "selector", "platform": "ax", "path": path]
             if let app = NSRunningApplication(processIdentifier: pidOf(parent)) {
@@ -353,7 +354,8 @@ func matchDict(_ element: AXUIElement, withSelector: Bool = false, visibility: V
 func regularApps(matching name: String?) -> [NSRunningApplication] {
     let wanted = name?.lowercased()
     return NSWorkspace.shared.runningApplications.filter { app in
-        guard app.activationPolicy == .regular, !app.isTerminated else { return false }
+        // With an app scope only approved apps are seen at all (BOFF-18648).
+        guard app.activationPolicy == .regular, !app.isTerminated, appInScope(app) else { return false }
         guard let wanted else { return true }
         return app.bundleIdentifier?.lowercased() == wanted || app.localizedName?.lowercased() == wanted
     }
@@ -431,6 +433,7 @@ func windowDict(_ window: AXUIElement, _ app: NSRunningApplication) -> [String: 
 func listWindows(_ params: [String: Any]) throws -> [String: Any] {
     try v3Prepare()
     let app = params["app"] as? String
+    if let app { try requireAppNameInScope(app) }
     var windows: [[String: Any]] = []
     outer: for running in regularApps(matching: app) {
         for window in windowsOf(running) {
@@ -529,9 +532,13 @@ func resolveSelector(_ target: [String: Any]) throws -> [AXUIElement] {
     }
     let apps: [NSRunningApplication]
     if let name = target["app"] as? String {
+        try requireAppNameInScope(name)
         apps = regularApps(matching: name)
     } else {
-        apps = NSWorkspace.shared.frontmostApplication.map { [$0] } ?? []
+        // One read of the app in front: the app checked is the app searched.
+        let front = NSWorkspace.shared.frontmostApplication
+        if let front { try requirePidInScope(front.processIdentifier) }
+        apps = front.map { [$0] } ?? []
     }
     let conditions = (target["window"] as? [String: Any]) ?? [:]
     var current: [AXUIElement] = []
@@ -544,7 +551,9 @@ func resolveSelector(_ target: [String: Any]) throws -> [AXUIElement] {
         try checkCancelled()
         var next: [AXUIElement] = []
         for parent in current {
-            let found = children(parent).filter { nodeMatches($0, node) }
+            // Under an app scope another process's children are never counted,
+            // so `index` picks among the approved app's own (BOFF-18648).
+            let found = children(parent).filter { (appScope == nil || pidInScope(pidOf($0))) && nodeMatches($0, node) }
             if let index = node["index"] as? Int {
                 if index >= 0 && index < found.count { next.append(found[index]) }
             } else {
@@ -555,6 +564,9 @@ func resolveSelector(_ target: [String: Any]) throws -> [AXUIElement] {
         current = next
         if current.isEmpty { break }
     }
+    // Under an app scope an element another process provides (a web view's
+    // remote accessibility children) is never returned (BOFF-18648).
+    if appScope != nil { current = current.filter { pidInScope(pidOf($0)) } }
     return current
 }
 
@@ -568,16 +580,20 @@ func elementsFor(_ target: [String: Any]) throws -> [AXUIElement] {
         return try resolveSelector(target)
     case "ref":
         guard let ref = target["ref"] as? String, let element = refs[ref], isAlive(element) else { return [] }
+        try requireElementInScope(element)
         return [element]
     case "point":
         guard let x = target["x"] as? Double, let y = target["y"] as? Double else { return [] }
+        try requireScopeAt(CGPoint(x: x, y: y))
         var element: AXUIElement?
         let system = AXUIElementCreateSystemWide()
         AXUIElementSetMessagingTimeout(system, v3AxTimeout)
         guard AXUIElementCopyElementAtPosition(system, Float(x), Float(y), &element) == .success, let element else { return [] }
+        try requireElementInScope(element)
         return [element]
     case "window":
         guard let app = target["app"] as? String else { return [] }
+        try requireAppNameInScope(app)
         let found = matchingWindows(app, target["title"] as? String)
         // Without a title: the app's main window. With one: every match, so
         // several are refused, never guessed.
@@ -590,6 +606,8 @@ func elementsFor(_ target: [String: Any]) throws -> [AXUIElement] {
 /// Exactly one element, or TARGET_NOT_FOUND with the count and candidates.
 func oneElement(_ target: [String: Any]) throws -> AXUIElement {
     let found = try elementsFor(target)
+    // Under an app scope the Apple menu is out of reach (BOFF-18648).
+    for element in found { try requireNotAppleMenu(element) }
     if found.count == 1 { return found[0] }
     if found.isEmpty { throw notFound("no element matches the target") }
     throw notFound(
@@ -610,6 +628,7 @@ func find(_ params: [String: Any]) throws -> [String: Any] {
     try v3Prepare()
     let found = try elementsFor(try targetParam(params))
     let limit = min(Swift.max((params["max"] as? Int) ?? 10, 1), v3MaxFind)
+    for element in found.prefix(limit) { try requireNotAppleMenu(element) }
     // Refs are valid until the next snapshot or find.
     resetRefs()
     return ["matches": found.prefix(limit).map { matchDict($0, withSelector: true) }, "truncated": found.count > limit]
@@ -840,14 +859,27 @@ func select(_ params: [String: Any]) throws -> Any? {
             if menuItem != nil { break }
             Thread.sleep(forTimeInterval: 0.05)
         }
-        guard let menuItem else {
-            // Close the menu that was opened, so nothing is left on the screen.
+        // Close the menu that was opened, so nothing is left on the screen.
+        let closeMenu = {
             if let menu = children(element).first(where: { roleOf($0) == "AXMenu" }) { _ = AXUIElementPerformAction(menu, kAXCancelAction as CFString) }
+        }
+        guard let menuItem else {
+            closeMenu()
             throw notFound("no item '\(item)' in the menu")
+        }
+        // The item that gets the press must itself be in scope (BOFF-18648).
+        do {
+            try requireElementInScope(menuItem)
+            try requireNotAppleMenu(menuItem)
+        } catch {
+            closeMenu()
+            throw error
         }
         try perform(menuItem, kAXPressAction)
     default:
         guard let row = namedItem(element, item) else { throw notFound("no item '\(item)' in the \(roleOf(element))") }
+        try requireElementInScope(row)
+        try requireNotAppleMenu(row)
         var settable: DarwinBoolean = false
         if AXUIElementIsAttributeSettable(row, kAXSelectedAttribute as CFString, &settable) == .success, settable.boolValue {
             try setAttribute(row, kAXSelectedAttribute, kCFBooleanTrue)
@@ -892,7 +924,11 @@ func applicationURL(_ name: String) throws -> URL {
         return url
     }
     var folders = applicationFolders
-    folders.append(FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Applications").path)
+    // With an app scope the person's own ~/Applications is not searched:
+    // an approved app could have saved a bundle there (BOFF-18648).
+    if appScope == nil {
+        folders.append(FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Applications").path)
+    }
     let wanted = "\(name.lowercased()).app"
     for folder in folders {
         guard let entries = try? FileManager.default.contentsOfDirectory(atPath: folder) else { continue }
@@ -950,10 +986,14 @@ final class OpenOutcome: @unchecked Sendable {
 func openApp(_ params: [String: Any]) throws -> [String: Any] {
     try v3Prepare()
     let name = (params["app"] as? String) ?? ""
+    // With an app scope the name asked for must itself be approved, before
+    // any lookup, so the answer never tells which other apps are installed.
+    try requireAppNameInScope(name)
     let url = try applicationURL(name)
     guard let bundle = Bundle(url: url), let bundleId = bundle.bundleIdentifier else {
         throw notFound("'\(name)' is not an application registered on this Mac")
     }
+    try requireScopedApplication(url, bundle)
     if v3RefusedApps.contains(bundleId.lowercased()) {
         throw unsupported("\(bundleId) runs commands; shell steps use the shell action and its own setting")
     }
@@ -965,6 +1005,9 @@ func openApp(_ params: [String: Any]) throws -> [String: Any] {
     let config = NSWorkspace.OpenConfiguration()
     config.activates = true
     config.promptsUserIfNeeded = false
+    // Under an app scope Launch Services must start the installation that
+    // was checked, not hand documents to another running copy (BOFF-18648).
+    if appScope != nil { config.allowsRunningApplicationSubstitution = false }
     let done = DispatchSemaphore(value: 0)
     let outcome = OpenOutcome()
     let completion: @Sendable (NSRunningApplication?, Error?) -> Void = { app, error in
@@ -1009,6 +1052,7 @@ func openApp(_ params: [String: Any]) throws -> [String: Any] {
 func closeApp(_ params: [String: Any]) throws -> Any? {
     try v3Prepare()
     let name = (params["app"] as? String) ?? ""
+    try requireAppNameInScope(name)
     let apps = regularApps(matching: name)
     if apps.isEmpty { throw notFound("\(name) is not running") }
     if apps.contains(where: { $0.bundleIdentifier?.lowercased() == "com.vibecontrols.desk-helper" }) {
@@ -1050,6 +1094,7 @@ func setFrame(_ window: AXUIElement, _ rect: CGRect) throws {
 func windowState(_ params: [String: Any]) throws -> [String: Any] {
     try v3Prepare()
     let name = (params["app"] as? String) ?? ""
+    try requireAppNameInScope(name)
     let wanted = (params["state"] as? String) ?? "normal"
     let title = params["title"] as? String
     let (window, app) = try oneWindow(name, title)
@@ -1138,11 +1183,13 @@ func treeSnapshot(_ params: [String: Any]) throws -> [String: Any] {
         root = try oneElement(target)
         if let owner = windowOf(root), let app = NSRunningApplication(processIdentifier: pidOf(owner)) { window = (owner, app) }
     } else if let app = scope["app"] as? String {
+        try requireAppNameInScope(app)
         let found = try oneWindow(app, scope["title"] as? String)
         root = found.0
         window = found
     } else {
         guard let front = NSWorkspace.shared.frontmostApplication else { throw notFound("no app is in front") }
+        try requirePidInScope(front.processIdentifier)
         if let title = scope["title"] as? String {
             let found = try oneWindow(appKey(front), title)
             root = found.0
@@ -1163,18 +1210,33 @@ func treeSnapshot(_ params: [String: Any]) throws -> [String: Any] {
     )
     var nodes: [[String: Any]] = []
     var truncated = false
+    // With an app scope (BOFF-18648) an element of another process, or one
+    // that another app's window covers, is left out with its text and ref;
+    // its children hang off the nearest element that is kept.
+    let layers = appScope != nil ? screenWindows() : nil
+    var visited = 0
     // Depth-first, children in order, so a parent always comes before its children.
     var stack: [(AXUIElement, Int, String?)] = [(root, 0, nil)]
     while let item = stack.popLast() {
         let (element, depth, parent) = item
         try checkCancelled()
-        if nodes.count >= maxNodes { truncated = true; break }
+        if nodes.count >= maxNodes || visited >= maxNodes * 4 { truncated = true; break }
+        visited += 1
+        if let layers, !shownInScope(frame(of: element), pidOf(element), layers) {
+            let hiddenKids = scopedChildren(element, children(element))
+            if depth < maxDepth {
+                for child in hiddenKids.reversed() { stack.append((child, depth + 1, parent)) }
+            } else if !hiddenKids.isEmpty {
+                truncated = true
+            }
+            continue
+        }
         var node = matchDict(element, visibility: visibility)
         node["depth"] = depth
         if let parent { node["parentRef"] = parent }
         if !names.isEmpty { node["attributes"] = attributesDict(element, names) }
         nodes.append(node)
-        let kids = children(element)
+        let kids = scopedChildren(element, children(element))
         if depth >= maxDepth {
             if !kids.isEmpty { truncated = true }
             continue
@@ -1184,7 +1246,10 @@ func treeSnapshot(_ params: [String: Any]) throws -> [String: Any] {
         for child in kids.reversed() { stack.append((child, depth + 1, ref)) }
     }
     var result: [String: Any] = ["format": "desk-tree-v1", "nodes": nodes, "truncated": truncated]
-    if let window { result["window"] = windowDict(window.0, window.1) }
+    // Under an app scope a window that another app covers is not described.
+    if let window, layers == nil || shownInScope(frame(of: window.0), pidOf(window.0), layers ?? []) {
+        result["window"] = windowDict(window.0, window.1)
+    }
     return result
 }
 

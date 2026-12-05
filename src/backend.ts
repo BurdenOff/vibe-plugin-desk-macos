@@ -26,10 +26,19 @@
  * that finds nothing carries `error.detail.matches = 0` (the guard removes
  * `detail` for version 2 callers).
  *
- * The backend does not set `enforcesAppScope` (BOFF-18156): the desk meta
- * never passes it an app scope, and on a person's own Mac under a Steward's
- * app list the meta runs only the actions whose input goes to the app in
- * front.
+ * App scope (BOFF-18648, the desk meta's `enforcesAppScope` from
+ * BOFF-18156): on a person's own Mac the meta passes the apps the person
+ * approved as `context.appScope`, and every screen request carries it to the
+ * helper (`Scope.swift`). The helper then refuses any target outside the
+ * approved apps (a point by the window on top there, a ref or selector by
+ * its app's process, an app named in a window target or a window action),
+ * types and presses keys only into an approved app in front that does not
+ * change, leaves other apps' and covered elements out of snapshots and
+ * composes screenshots of the approved apps' windows only. Every such
+ * refusal is `LOCAL_CONSENT_OFF` with `app '<name>' is not on the allow
+ * list`, so the meta audits it. A `key` action that is a macOS system
+ * shortcut (Spotlight, the app switcher, Force Quit, Mission Control, ...)
+ * is refused here, before the helper is asked.
  *
  * Fencing, idempotency, timeouts, consent and the kill switch are the desk
  * meta's (`@vibecontrols/vibe-plugin-desk`), not this backend's.
@@ -51,6 +60,7 @@ import {
   type MacPermission,
   type MacPermissions,
 } from "./native.js";
+import { macSystemShortcut, printableCombo, readAppScope } from "./scope.js";
 import {
   hasSnapshotOptions,
   isMacV3Action,
@@ -163,6 +173,8 @@ const fail = (
 export class MacDeskBackend implements DeskBackend {
   readonly kind = "macos";
   readonly actions: readonly DeskActionType[] = MAC_ACTIONS;
+  /** Honours the desk meta's `context.appScope` (BOFF-18156, BOFF-18648). */
+  readonly enforcesAppScope = true;
 
   /** Desk contract v3: what this provider resolves (section 6). */
   capabilities(): DeskProviderCapabilities {
@@ -249,17 +261,35 @@ export class MacDeskBackend implements DeskBackend {
     context: Parameters<DeskBackend["act"]>[1],
   ): Promise<DeskBackendResult> {
     const { signal } = context;
+    const appScope = readAppScope(context);
+    if (appScope === null) {
+      return fail(
+        "LOCAL_CONSENT_OFF",
+        "the app scope is malformed, so the app allow list cannot be held",
+      );
+    }
+    if (appScope && action.type === "key") {
+      // With an app scope, a key combination macOS handles instead of the
+      // app in front is refused before anything is pressed (BOFF-18641).
+      const reason = macSystemShortcut(action.keys);
+      if (reason) {
+        return fail(
+          "LOCAL_CONSENT_OFF",
+          `key combination '${printableCombo(action.keys.join(" "))}' is ${reason} that the system handles, not the app in front`,
+        );
+      }
+    }
     let needed: readonly MacPermission[];
     let job: () => Promise<DeskBackendResult>;
     if (isMacV3Action(action)) {
       needed = REQUIRED_PERMISSIONS[action.type];
-      job = () => runV3(this.native, action, signal);
+      job = () => runV3(this.native, action, signal, appScope);
     } else if (hasSnapshotOptions(action)) {
       needed = REQUIRED_PERMISSIONS.snapshot;
-      job = () => runV3(this.native, action, signal);
+      job = () => runV3(this.native, action, signal, appScope);
     } else if (isMacV2Action(action)) {
       needed = REQUIRED_PERMISSIONS[action.type];
-      job = () => this.run(action, signal);
+      job = () => this.run(action, signal, appScope);
     } else {
       return fail("DESK_OFFLINE", `the macOS desk cannot ${action.type}`);
     }
@@ -280,8 +310,9 @@ export class MacDeskBackend implements DeskBackend {
   private async run(
     action: MacV2Action,
     signal: AbortSignal,
+    appScope: readonly string[] | undefined,
   ): Promise<DeskBackendResult> {
-    const opts = { signal };
+    const opts = appScope ? { signal, appScope } : { signal };
     switch (action.type) {
       case "screenshot":
         return { ok: true, screenshotPng: await this.native.screenshot(opts) };
@@ -340,6 +371,13 @@ export class MacDeskBackend implements DeskBackend {
           return fail("UNSUPPORTED_ON_DESK", err.message);
         case "TIMEOUT":
           return fail("TIMEOUT", err.message);
+        case "LOCAL_CONSENT_OFF":
+          // The app scope's refusal (BOFF-18648); the desk meta audits it.
+          return fail(
+            "LOCAL_CONSENT_OFF",
+            err.message,
+            readErrorDetail(err.detail),
+          );
         case "CANCELLED":
           return fail("TIMEOUT", "the action was cancelled");
         case "PERMISSION_DENIED":

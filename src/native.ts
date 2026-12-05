@@ -78,7 +78,9 @@ export type MacNativeErrorCode =
   // Desk contract v3 (P2-05m): the codes of the same name in the contract.
   | "DESK_UNAVAILABLE"
   | "UNSUPPORTED_ON_DESK"
-  | "TIMEOUT";
+  | "TIMEOUT"
+  // The app scope's refusal (BOFF-18648): the desk meta audits it.
+  | "LOCAL_CONSENT_OFF";
 
 export class MacNativeError extends Error {
   constructor(
@@ -122,6 +124,12 @@ export type MacV3Method = (typeof MAC_V3_METHODS)[number];
 
 export interface CallOptions {
   signal?: AbortSignal;
+  /**
+   * The desk meta's app scope (BOFF-18648): the approved app names,
+   * lower-cased. The helper refuses anything outside them, as
+   * LOCAL_CONSENT_OFF "app '<name>' is not on the allow list".
+   */
+  appScope?: readonly string[];
 }
 
 export interface RequestPermissionsOptions extends CallOptions {
