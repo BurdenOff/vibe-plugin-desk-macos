@@ -314,7 +314,8 @@ func selectorFor(_ element: AXUIElement) -> [String: Any]? {
         guard let parentObject = attribute(current, kAXParentAttribute) else { return nil }
         // kAXParentAttribute always holds an AXUIElement.
         let parent = parentObject as! AXUIElement
-        path.insert(selectorNode(for: current, among: children(parent)), at: 0)
+        let siblings = children(parent).filter { appScope == nil || pidInScope(pidOf($0)) }
+        path.insert(selectorNode(for: current, among: siblings), at: 0)
         if roleOf(parent) == "AXWindow" {
             var selector: [String: Any] = ["by": "selector", "platform": "ax", "path": path]
             if let app = NSRunningApplication(processIdentifier: pidOf(parent)) {
@@ -550,7 +551,9 @@ func resolveSelector(_ target: [String: Any]) throws -> [AXUIElement] {
         try checkCancelled()
         var next: [AXUIElement] = []
         for parent in current {
-            let found = children(parent).filter { nodeMatches($0, node) }
+            // Under an app scope another process's children are never counted,
+            // so `index` picks among the approved app's own (BOFF-18648).
+            let found = children(parent).filter { (appScope == nil || pidInScope(pidOf($0))) && nodeMatches($0, node) }
             if let index = node["index"] as? Int {
                 if index >= 0 && index < found.count { next.append(found[index]) }
             } else {
@@ -1002,6 +1005,9 @@ func openApp(_ params: [String: Any]) throws -> [String: Any] {
     let config = NSWorkspace.OpenConfiguration()
     config.activates = true
     config.promptsUserIfNeeded = false
+    // Under an app scope Launch Services must start the installation that
+    // was checked, not hand documents to another running copy (BOFF-18648).
+    if appScope != nil { config.allowsRunningApplicationSubstitution = false }
     let done = DispatchSemaphore(value: 0)
     let outcome = OpenOutcome()
     let completion: @Sendable (NSRunningApplication?, Error?) -> Void = { app, error in
@@ -1217,8 +1223,11 @@ func treeSnapshot(_ params: [String: Any]) throws -> [String: Any] {
         if nodes.count >= maxNodes || visited >= maxNodes * 4 { truncated = true; break }
         visited += 1
         if let layers, !shownInScope(frame(of: element), pidOf(element), layers) {
+            let hiddenKids = scopedChildren(element, children(element))
             if depth < maxDepth {
-                for child in scopedChildren(element, children(element)).reversed() { stack.append((child, depth + 1, parent)) }
+                for child in hiddenKids.reversed() { stack.append((child, depth + 1, parent)) }
+            } else if !hiddenKids.isEmpty {
+                truncated = true
             }
             continue
         }

@@ -250,7 +250,11 @@ func frontChanged(_ message: String) -> HelperError {
 /// The folders an app may be started from under a scope: only an
 /// administrator installs there, so an approved app that can save files
 /// cannot plant an app bundle for a Steward to start.
-let scopedApplicationFolders = ["/Applications", "/System/Applications", "/System/Library/CoreServices"]
+let scopedApplicationFolders = [
+    "/Applications", "/System/Applications", "/System/Library/CoreServices",
+    // Safari and its helpers live in Apple's read-only app cryptex (SIP).
+    "/System/Volumes/Preboot/Cryptexes/App/System/Applications",
+]
 
 /// Under a scope: `open_app` starts only an approved app (by its bundle id or
 /// name) that lives in a system application folder and whose code signature
