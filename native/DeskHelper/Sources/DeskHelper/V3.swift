@@ -762,6 +762,9 @@ func perform(_ element: AXUIElement, _ action: String) throws {
     guard actionNames(element).contains(action) else {
         throw unsupported("the \(roleOf(element)) element does not support \(action)")
     }
+    // A request cancelled while its target was looked up sends no UI mutation
+    // (BOFF-18393): every press, confirm and pick goes through here.
+    try checkCancelled()
     let status = AXUIElementPerformAction(element, action as CFString)
     guard status == .success else {
         throw HelperError(code: "HELPER_FAILED", message: "\(action) failed (\(status.rawValue))")
@@ -773,6 +776,8 @@ func setAttribute(_ element: AXUIElement, _ name: String, _ value: CFTypeRef) th
     guard AXUIElementIsAttributeSettable(element, name as CFString, &settable) == .success, settable.boolValue else {
         throw unsupported("the \(roleOf(element)) element's \(name) cannot be set")
     }
+    // As for perform: no attribute is set for a cancelled request (BOFF-18393).
+    try checkCancelled()
     let status = AXUIElementSetAttributeValue(element, name as CFString, value)
     guard status == .success else {
         throw HelperError(code: "HELPER_FAILED", message: "setting \(name) failed (\(status.rawValue))")
