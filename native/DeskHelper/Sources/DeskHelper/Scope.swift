@@ -33,7 +33,7 @@ import Security
 var appScope: Set<String>? = nil
 
 let maxScopeApps = 64
-let maxScopeApp = 200
+let maxScopeApp = 256
 /// UTF-16 units typed between two checks of the app in front, under a scope.
 let scopedTypeChunk = 16
 /// How long a targeted type waits for the focus to reach the clicked app.
@@ -52,7 +52,7 @@ func parseScope(_ params: [String: Any]) throws -> Set<String>? {
     }
     var names = Set<String>()
     for item in apps {
-        guard let name = item as? String, name.count <= maxScopeApp else { throw scopeMalformed() }
+        guard let name = item as? String, name.utf16.count <= maxScopeApp else { throw scopeMalformed() }
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if !trimmed.isEmpty { names.insert(trimmed) }
     }
