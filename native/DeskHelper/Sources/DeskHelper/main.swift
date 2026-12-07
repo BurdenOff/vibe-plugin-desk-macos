@@ -552,26 +552,147 @@ func screenshot() throws -> [String: Any] {
     }
 }
 
-// MARK: - Indicator ("Steward in control")
+// MARK: - Indicator ("Steward in control" and "being viewed")
 
 final class Indicator: NSObject {
+    private struct ControlState {
+        let holder: String
+        let product: String
+        let since: String
+    }
+
+    private struct ViewingState {
+        let since: String
+        let viewers: [String]
+    }
+
     private var statusItem: NSStatusItem?
     private var borders: [NSWindow] = []
+    private var controlState: ControlState?
+    private var viewingState: ViewingState?
 
-    func show(stewardName: String, since: String) {
+    private static let questionScalar: Unicode.Scalar = "?"
+
+    private static func cleanText(_ raw: String, maxLen: Int) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let scalars = trimmed.unicodeScalars.map { scalar -> Unicode.Scalar in
+            (scalar.value < 0x20 || scalar.value == 0x7F) ? questionScalar : scalar
+        }
+        return String(String(String.UnicodeScalarView(scalars)).prefix(maxLen))
+    }
+
+    private static func cleanViewers(_ raw: [String]) -> [String] {
+        let present = Set(raw)
+        var labels: [String] = []
+        if present.contains("person") { labels.append("person") }
+        if present.contains("steward") { labels.append("Steward") }
+        if present.contains("workflow") { labels.append("workflow") }
+        return labels
+    }
+
+    func show(stewardName: String, since: String, holderKind: String? = nil) {
+        let cleanSince = Indicator.cleanText(since, maxLen: 64)
+        if holderKind == "workflow" {
+            let name = Indicator.cleanText(stewardName, maxLen: 80)
+            controlState = ControlState(
+                holder: name.isEmpty ? "FluidGrids" : name,
+                product: "FluidGrids",
+                since: cleanSince
+            )
+        } else {
+            let name = Indicator.cleanText(stewardName, maxLen: 60)
+            controlState = ControlState(
+                holder: "Steward \(name.isEmpty ? "A Steward" : name)",
+                product: "Steward",
+                since: cleanSince
+            )
+        }
+        render()
+    }
+
+    func hide() {
+        controlState = nil
+        render()
+    }
+
+    func showViewing(since: String, viewers: [String]) {
+        viewingState = ViewingState(
+            since: Indicator.cleanText(since, maxLen: 64),
+            viewers: Indicator.cleanViewers(viewers)
+        )
+        render()
+    }
+
+    func hideViewing() {
+        viewingState = nil
+        render()
+    }
+
+    private func render() {
+        guard controlState != nil || viewingState != nil else {
+            teardown()
+            return
+        }
         if statusItem == nil {
             statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         }
-        statusItem?.button?.title = "● Steward \(stewardName) in control"
         let menu = NSMenu()
-        let header = NSMenuItem(title: "Steward \(stewardName) has controlled this Mac since \(since)", action: nil, keyEquivalent: "")
-        header.isEnabled = false
-        menu.addItem(header)
+        let borderColor: CGColor
+        let stopTitle: String
+
+        if let viewing = viewingState {
+            let viewed = viewing.viewers.isEmpty
+                ? "being viewed"
+                : "being viewed (\(viewing.viewers.joined(separator: ", ")))"
+            borderColor = NSColor.systemPurple.cgColor
+            if let control = controlState {
+                statusItem?.button?.title = "◉ \(control.holder) in control (being viewed)"
+                let controlHeader = NSMenuItem(
+                    title: "\(control.holder) has controlled this Mac since \(control.since)",
+                    action: nil,
+                    keyEquivalent: ""
+                )
+                controlHeader.isEnabled = false
+                menu.addItem(controlHeader)
+                let viewText = viewing.since.isEmpty
+                    ? "Screen is \(viewed)"
+                    : "Screen is \(viewed) since \(viewing.since)"
+                let viewHeader = NSMenuItem(title: viewText, action: nil, keyEquivalent: "")
+                viewHeader.isEnabled = false
+                menu.addItem(viewHeader)
+                stopTitle = "Stop \(control.product) (kill switch)  ⌃⌥⌘K"
+            } else {
+                statusItem?.button?.title = "◉ Screen is being viewed"
+                let viewText = viewing.since.isEmpty
+                    ? "This Mac is \(viewed)"
+                    : "This Mac is \(viewed) since \(viewing.since)"
+                let viewHeader = NSMenuItem(title: viewText, action: nil, keyEquivalent: "")
+                viewHeader.isEnabled = false
+                menu.addItem(viewHeader)
+                stopTitle = "Stop live view (kill switch)  ⌃⌥⌘K"
+            }
+        } else if let control = controlState {
+            borderColor = NSColor.systemOrange.cgColor
+            statusItem?.button?.title = "● \(control.holder) in control"
+            let header = NSMenuItem(
+                title: "\(control.holder) has controlled this Mac since \(control.since)",
+                action: nil,
+                keyEquivalent: ""
+            )
+            header.isEnabled = false
+            menu.addItem(header)
+            stopTitle = "Stop \(control.product) (kill switch)  ⌃⌥⌘K"
+        } else {
+            teardown()
+            return
+        }
+
         menu.addItem(.separator())
-        let stop = NSMenuItem(title: "Stop Steward (kill switch)  ⌃⌥⌘K", action: #selector(stopPressed), keyEquivalent: "")
+        let stop = NSMenuItem(title: stopTitle, action: #selector(stopPressed), keyEquivalent: "")
         stop.target = self
         menu.addItem(stop)
         statusItem?.menu = menu
+
         if borders.isEmpty {
             for screen in NSScreen.screens {
                 let window = NSWindow(contentRect: screen.frame, styleMask: .borderless, backing: .buffered, defer: false)
@@ -582,16 +703,20 @@ final class Indicator: NSObject {
                 window.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle]
                 let view = NSView(frame: NSRect(origin: .zero, size: screen.frame.size))
                 view.wantsLayer = true
-                view.layer?.borderColor = NSColor.systemOrange.cgColor
+                view.layer?.borderColor = borderColor
                 view.layer?.borderWidth = 4
                 window.contentView = view
                 window.orderFrontRegardless()
                 borders.append(window)
             }
+        } else {
+            for window in borders {
+                window.contentView?.layer?.borderColor = borderColor
+            }
         }
     }
 
-    func hide() {
+    private func teardown() {
         if let item = statusItem { NSStatusBar.system.removeStatusItem(item) }
         statusItem = nil
         for window in borders { window.orderOut(nil) }
@@ -699,9 +824,19 @@ func handle(_ id: Int, _ method: String, _ params: [String: Any]) {
         case "indicator":
             if let state = params["state"] as? [String: Any], let name = state["stewardName"] as? String {
                 let since = (state["since"] as? String) ?? ""
-                try onMain { indicator.show(stewardName: name, since: since) }
+                let holderKind = state["holderKind"] as? String
+                try onMain { indicator.show(stewardName: name, since: since, holderKind: holderKind) }
             } else {
                 try onMain { indicator.hide() }
+            }
+            result = nil
+        case "viewing":
+            if let state = params["state"] as? [String: Any] {
+                let since = (state["since"] as? String) ?? ""
+                let viewers = (state["viewers"] as? [String]) ?? []
+                try onMain { indicator.showViewing(since: since, viewers: viewers) }
+            } else {
+                try onMain { indicator.hideViewing() }
             }
             result = nil
         default:

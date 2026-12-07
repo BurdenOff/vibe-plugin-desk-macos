@@ -24,6 +24,7 @@ import {
   type MacSnapshot,
   type MacTarget,
   type MacV3Method,
+  type MacViewingState,
 } from "./native.js";
 
 /** A running helper, as {@link createHelperBridge} sees it. */
@@ -205,9 +206,13 @@ export function createHelperBridge(
   let lastExit = "";
   let starts = 0;
   let replayIndicator = false;
+  let replayViewing = false;
   // The indicator the desk last asked for: a restarted helper shows it again,
   // so a Steward never keeps control of the Mac without it.
   let indicator: MacIndicatorState | null = null;
+  // The live-view state the desk last asked for (BOFF-19327): a restarted
+  // helper shows "being viewed" again too.
+  let viewing: MacViewingState | null = null;
   // Helpers stopped on purpose to start a fresh one: their exit is no crash
   // and fails no call (the calls in flight belong to the new helper).
   const retired = new WeakSet<HelperProcess>();
@@ -255,6 +260,7 @@ export function createHelperBridge(
     proc = child;
     starts += 1;
     replayIndicator = starts > 1 && indicator !== null;
+    replayViewing = starts > 1 && viewing !== null;
     let didConnect = child.connected === undefined;
     void child.connected?.then(() => {
       didConnect = true;
@@ -313,10 +319,17 @@ export function createHelperBridge(
     } catch (err) {
       return Promise.reject(err);
     }
-    if (replayIndicator && method !== "indicator") {
+    const sendIndicator = replayIndicator && method !== "indicator";
+    const sendViewing = replayViewing && method !== "viewing";
+    if (sendIndicator) replayIndicator = false;
+    if (sendViewing) replayViewing = false;
+    if (sendIndicator) {
       // Sent before this call, so the indicator is back before any action.
-      replayIndicator = false;
       void call("indicator", { state: indicator }).catch(() => undefined);
+    }
+    if (sendViewing) {
+      // Sent before this call, so the "being viewed" state is back too.
+      void call("viewing", { state: viewing }).catch(() => undefined);
     }
     const id = nextId++;
     return new Promise<unknown>((resolve, reject) => {
@@ -454,7 +467,13 @@ export function createHelperBridge(
     },
     showIndicator: (state: MacIndicatorState | null) => {
       indicator = state;
+      replayIndicator = false;
       return none(call("indicator", { state }));
+    },
+    showViewing: (state: MacViewingState | null) => {
+      viewing = state;
+      replayViewing = false;
+      return none(call("viewing", { state }));
     },
     v3: (method: MacV3Method, params, options) => call(method, params, options),
     async close() {

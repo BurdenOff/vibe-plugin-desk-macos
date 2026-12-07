@@ -87,7 +87,7 @@ The plugin prompts for a permission at most once every two minutes, so a Steward
 
 ## "Steward in control"
 
-While a Steward holds the desk the helper shows a menu bar item ("● Steward <name> in control") and an orange border around every screen. If the helper restarts while a Steward holds the desk, the indicator is shown again before any other call. The desk meta turns it on and off through the `showIndicator` hook; the app allow list reads the app in front through the `activeApp` hook.
+While a Steward holds the desk the helper shows a menu bar item ("● Steward <name> in control") and an orange border around every screen (for a FluidGrids session with `holderKind: "workflow"`, "● <name> in control"). While a live-view stream is watching the screen (`showViewing`, BOFF-19327 / DR12), the border switches to purple and the menu bar item and menu show "being viewed" with viewer holder kinds only (never viewer names); stopping live view restores the orange control indicator when a session is still active, or hides the indicator when idle. If the helper restarts while a Steward holds the desk or live view is active, both states are shown again before any other call. The desk meta turns them on and off through the `showIndicator` and `showViewing` hooks; the app allow list reads the app in front through the `activeApp` hook.
 
 The menu bar item has "Stop Steward", and Control-Option-Command-K works from anywhere. The hotkey is a Carbon hot key, which needs no permission, so it works before and after Accessibility is turned on without restarting anything. Both press the desk meta's kill switch (its `desk`/`kill` service): every action in flight is aborted and every approval withdrawn. `vibe desk resume` releases it.
 

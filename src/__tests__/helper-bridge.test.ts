@@ -418,6 +418,72 @@ describe("createHelperBridge", () => {
     await b.close();
   });
 
+  it("shows the viewing state again on a restarted helper, alone and alongside the indicator", async () => {
+    const procs: Array<ReturnType<typeof fakeProcess>> = [];
+    let clock = 1_000;
+    const b = createHelperBridge(
+      () => {
+        const f = fakeProcess(({ id, method }) =>
+          method === "permissions"
+            ? ok(id, { accessibility: true, screenRecording: true })
+            : ok(id, null),
+        );
+        procs.push(f);
+        return f.proc;
+      },
+      { now: () => clock },
+    );
+    const viewing = {
+      since: "2026-12-07T19:00:00Z",
+      viewers: ["person"] as const,
+    };
+    const control = {
+      stewardName: "Ada",
+      since: "2026-12-07T19:00:00Z",
+    };
+    // Viewing only: replays viewing on restart.
+    await b.showViewing(viewing);
+    procs[0]!.crash();
+    await Bun.sleep(1);
+    await b.permissions();
+    expect(procs[1]!.written.map((w) => w.method)).toEqual([
+      "viewing",
+      "permissions",
+    ]);
+    expect(procs[1]!.written[0]!.params).toEqual({ state: viewing });
+    // Concurrent control + viewing: replays both on restart.
+    await b.showIndicator(control);
+    clock += HELPER_LIMITS.crashWindowMs + 1;
+    procs[1]!.crash();
+    await Bun.sleep(1);
+    await b.permissions();
+    expect(procs[2]!.written.map((w) => w.method)).toEqual([
+      "indicator",
+      "viewing",
+      "permissions",
+    ]);
+    expect(procs[2]!.written[0]!.params).toEqual({ state: control });
+    expect(procs[2]!.written[1]!.params).toEqual({ state: viewing });
+    // Clearing viewing leaves only indicator replaying on restart.
+    await b.showViewing(null);
+    clock += HELPER_LIMITS.crashWindowMs + 1;
+    procs[2]!.crash();
+    await Bun.sleep(1);
+    await b.permissions();
+    expect(procs[3]!.written.map((w) => w.method)).toEqual([
+      "indicator",
+      "permissions",
+    ]);
+    // Clearing indicator leaves nothing replaying on restart.
+    await b.showIndicator(null);
+    clock += HELPER_LIMITS.crashWindowMs + 1;
+    procs[3]!.crash();
+    await Bun.sleep(1);
+    await b.permissions();
+    expect(procs[4]!.written.map((w) => w.method)).toEqual(["permissions"]);
+    await b.close();
+  });
+
   it("passes on helper warnings, shortened", async () => {
     const events: unknown[] = [];
     const f = fakeProcess(() => undefined);
