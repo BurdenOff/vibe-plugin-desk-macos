@@ -59,6 +59,8 @@ import {
   MacNativeError,
   type MacPermission,
   type MacPermissions,
+  type MacViewerKind,
+  type MacViewingState,
 } from "./native.js";
 import { macSystemShortcut, printableCombo, readAppScope } from "./scope.js";
 import {
@@ -415,10 +417,22 @@ export class MacDeskBackend implements DeskBackend {
   }
 
   /** Show or hide the "Steward in control" indicator. Never throws. */
-  showIndicator(state: { stewardName: string; since: string } | null): void {
+  showIndicator(
+    state: {
+      stewardName: string;
+      since: string;
+      holderKind?: "workflow";
+    } | null,
+  ): void {
     this.native
       .showIndicator(
-        state ? { stewardName: state.stewardName, since: state.since } : null,
+        state
+          ? {
+              stewardName: state.stewardName,
+              since: state.since,
+              ...(state.holderKind ? { holderKind: state.holderKind } : {}),
+            }
+          : null,
       )
       .catch((err: unknown) => {
         this.options.onWarn?.(
@@ -427,7 +441,48 @@ export class MacDeskBackend implements DeskBackend {
       });
   }
 
+  /**
+   * Show or hide the "being viewed" live-view indicator (BOFF-19327, DR12).
+   * Independent of `showIndicator`: while both are active the helper draws
+   * both states, and hiding one leaves the other visible. Never throws.
+   */
+  showViewing(state: MacViewingState | null): void {
+    this.native
+      .showViewing(state ? sanitizeViewing(state) : null)
+      .catch((err: unknown) => {
+        this.options.onWarn?.(
+          `could not update the live-view indicator: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      });
+  }
+
   close(): Promise<void> {
     return this.native.close();
   }
+}
+
+const VIEWER_KINDS: ReadonlySet<MacViewerKind> = new Set([
+  "workflow",
+  "steward",
+  "person",
+]);
+
+function sanitizeViewing(state: MacViewingState): {
+  since: string;
+  viewers: MacViewerKind[];
+} {
+  const viewers: MacViewerKind[] = [];
+  const seen = new Set<MacViewerKind>();
+  if (Array.isArray(state.viewers)) {
+    for (const kind of state.viewers) {
+      if (VIEWER_KINDS.has(kind) && !seen.has(kind)) {
+        seen.add(kind);
+        viewers.push(kind);
+      }
+    }
+  }
+  return {
+    since: typeof state.since === "string" ? state.since : "",
+    viewers,
+  };
 }

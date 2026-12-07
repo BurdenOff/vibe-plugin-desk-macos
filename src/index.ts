@@ -246,11 +246,14 @@ export {
 } from "./helper-launch.js";
 export {
   type MacAppInfo,
+  type MacIndicatorState,
   type MacNativeBridge,
   MacNativeError,
   type MacPermission,
   type MacPermissions,
   MAC_V3_METHODS,
   type MacV3Method,
+  type MacViewerKind,
+  type MacViewingState,
   type RequestPermissionsOptions,
 } from "./native.js";

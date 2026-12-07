@@ -258,4 +258,58 @@ describe("own-machine safety hooks (BOFF-16567)", () => {
     await b.close();
     expect(native.closed).toBe(true);
   });
+
+  it("shows and hides the live-view indicator, composes with control, sanitizes viewers, and never throws", async () => {
+    const native = new FakeMacNative();
+    const warnings: string[] = [];
+    const b = new MacDeskBackend(native, {
+      onWarn: (m) => void warnings.push(m),
+    });
+    // Idle -> viewing (deduplicates and drops unknown viewer strings).
+    b.showViewing({
+      since: "2026-12-07T19:00:00Z",
+      viewers: [
+        "person",
+        "steward",
+        "person",
+        "secret@corp",
+      ] as unknown as Array<"workflow" | "steward" | "person">,
+    });
+    await Bun.sleep(1);
+    expect(native.viewing).toEqual({
+      since: "2026-12-07T19:00:00Z",
+      viewers: ["person", "steward"],
+    });
+    // Concurrent control (workflow) + viewing: both remain independently set.
+    b.showIndicator({
+      stewardName: "FluidGrids workflow Invoices",
+      since: "2026-12-07T19:01:00Z",
+      holderKind: "workflow",
+    });
+    await Bun.sleep(1);
+    expect(native.indicator).toEqual({
+      stewardName: "FluidGrids workflow Invoices",
+      since: "2026-12-07T19:01:00Z",
+      holderKind: "workflow",
+    });
+    expect(native.viewing).toEqual({
+      since: "2026-12-07T19:00:00Z",
+      viewers: ["person", "steward"],
+    });
+    // Clearing viewing leaves control intact.
+    b.showViewing(null);
+    await Bun.sleep(1);
+    expect(native.viewing).toBeNull();
+    expect(native.indicator).not.toBeNull();
+    // Clearing control returns to idle.
+    b.showIndicator(null);
+    await Bun.sleep(1);
+    expect(native.indicator).toBeNull();
+    // Errors are warned and never thrown.
+    native.failNext = { method: "viewing", error: new Error("no menu bar") };
+    b.showViewing({ since: "t", viewers: ["person"] });
+    await Bun.sleep(1);
+    expect(warnings[0]).toContain("no menu bar");
+    await b.close();
+  });
 });

@@ -12,6 +12,7 @@ import {
   type MacPermissions,
   type MacSnapshot,
   type MacV3Method,
+  type MacViewingState,
   type RequestPermissionsOptions,
 } from "../native.js";
 import { FakeAxDesk } from "./fake-v3.js";
@@ -37,6 +38,7 @@ export class FakeMacNative implements MacNativeBridge {
   /** Calls of this method never finish until aborted. */
   hang: string | null = null;
   indicator: MacIndicatorState | null = null;
+  viewing: MacViewingState | null = null;
   closed = false;
   /** The in-memory Mac behind the desk contract v3 methods. */
   readonly desk = new FakeAxDesk();
@@ -154,6 +156,11 @@ export class FakeMacNative implements MacNativeBridge {
   async showIndicator(state: MacIndicatorState | null) {
     await this.record("indicator", [state], undefined, () => undefined);
     this.indicator = state;
+  }
+
+  async showViewing(state: MacViewingState | null) {
+    await this.record("viewing", [state], undefined, () => undefined);
+    this.viewing = state;
   }
 
   v3(

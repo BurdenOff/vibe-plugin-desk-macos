@@ -62,10 +62,28 @@ export interface MacSnapshot {
 /** Where an input lands. `ref` comes from the last snapshot. */
 export type MacTarget = DeskTarget;
 
-/** The indicator the helper draws while a Steward is in control. */
+/** The indicator the helper draws while a Steward or workflow is in control. */
 export interface MacIndicatorState {
   stewardName: string;
   since: string;
+  /**
+   * Set for a FluidGrids session (BOFF-18662): `stewardName` is then the
+   * whole label, "FluidGrids workflow Invoices".
+   */
+  holderKind?: "workflow";
+}
+
+/** Holder kind of a live-view viewer (S-16552a, BOFF-19327). */
+export type MacViewerKind = "workflow" | "steward" | "person";
+
+/**
+ * Who is watching this Mac over the live-view bridge stream (BOFF-19327,
+ * DR12); null hides the "being viewed" state. Holder kinds only: never who
+ * the viewer is by name.
+ */
+export interface MacViewingState {
+  since: string;
+  viewers: readonly MacViewerKind[];
 }
 
 /** Error codes the helper answers with. */
@@ -183,6 +201,8 @@ export interface MacNativeBridge {
   activeApp(options?: CallOptions): Promise<MacAppInfo | null>;
   /** Show (state) or hide (null) the "Steward in control" indicator. */
   showIndicator(state: MacIndicatorState | null): Promise<void>;
+  /** Show (state) or hide (null) the "being viewed" live-view indicator (BOFF-19327, DR12). */
+  showViewing(state: MacViewingState | null): Promise<void>;
   /**
    * One desk contract v3 call (P2-05m). Resolves with the helper's result,
    * unchecked: `v3.ts` reads it. Rejects with a {@link MacNativeError}.
