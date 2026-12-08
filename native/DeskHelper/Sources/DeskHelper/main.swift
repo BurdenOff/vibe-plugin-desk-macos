@@ -604,8 +604,8 @@ private struct LiveSensitiveFieldInspector: SensitiveFieldInspector {
         if isSensitiveField(role: role, subrole: subrole, labels: labels) {
             if let rect = frame(of: element), rect.width > 0, rect.height > 0 {
                 rects.append(rect)
-            } else if let winFrame, winFrame.width > 0, winFrame.height > 0 {
-                rects.append(winFrame)
+            } else if let windowFrame, windowFrame.width > 0, windowFrame.height > 0 {
+                rects.append(windowFrame)
             } else {
                 throw MaskingError.incompleteInspection(
                     "sensitive field in pid \(pid) has no readable frame"
