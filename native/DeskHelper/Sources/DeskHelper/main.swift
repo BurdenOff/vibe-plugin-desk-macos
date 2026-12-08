@@ -506,6 +506,15 @@ private struct AxRef: Hashable {
     static func == (lhs: AxRef, rhs: AxRef) -> Bool { CFEqual(lhs.element, rhs.element) }
 }
 
+/// HIServices function mapping an AXWindow element to its exact CGWindowID.
+@_silgen_name("_AXUIElementGetWindow")
+private func _AXUIElementGetWindow(_ element: AXUIElement, _ outWindow: UnsafeMutablePointer<CGWindowID>) -> AXError
+
+private func axWindowID(_ element: AXUIElement) -> CGWindowID? {
+    var winID: CGWindowID = 0
+    return _AXUIElementGetWindow(element, &winID) == .success && winID != 0 ? winID : nil
+}
+
 /// On-screen windows belonging to `pids` that intersect `displayFrame`, sorted
 /// deterministically by window id for before/after geometry checks (BOFF-18783).
 /// Returns `nil` if window enumeration fails (never masquerading as empty).
@@ -531,10 +540,11 @@ func capturedWindowFrames(for pids: Set<pid_t>, on displayFrame: CGRect) -> [Cap
 }
 
 /// Walks the FULL Accessibility tree of every captured approved application
-/// (never skipping elements covered by another app's window) so sensitive
-/// fields across the entire captured window are masked (BOFF-18783).
-/// Fails closed on AX errors, malformed attributes, cancellation, or deadline
-/// expiry, and masks in full any captured window that has no matching AX root.
+/// on `displayFrame` (never skipping elements covered by another app's window)
+/// so sensitive fields across the entire captured window are masked (BOFF-18783).
+/// Fails closed on AX errors (including `.notImplemented`), malformed
+/// attributes, cancellation, or deadline expiry, and masks in full any captured
+/// window that cannot be unambiguously matched to an inspected AX window root.
 private struct LiveSensitiveFieldInspector: SensitiveFieldInspector {
     private static let maxNodesPerApp = 20_000
     private static let maxDepth = 48
@@ -552,14 +562,15 @@ private struct LiveSensitiveFieldInspector: SensitiveFieldInspector {
     }
 
     /// Strict AX attribute reader: returns nil only when the attribute is
-    /// legitimately absent, and throws `incompleteInspection` on failed reads.
+    /// legitimately absent (`.attributeUnsupported` or `.noValue`), and throws
+    /// `incompleteInspection` on any error including `.notImplemented`.
     private func strictAttribute(_ element: AXUIElement, _ name: String, pid: pid_t) throws -> AnyObject? {
         var value: AnyObject?
         let err = AXUIElementCopyAttributeValue(element, name as CFString, &value)
         switch err {
         case .success:
             return value
-        case .attributeUnsupported, .noValue, .notImplemented:
+        case .attributeUnsupported, .noValue:
             return nil
         default:
             throw MaskingError.incompleteInspection(
@@ -596,15 +607,18 @@ private struct LiveSensitiveFieldInspector: SensitiveFieldInspector {
 
     func sensitiveRects(
         for pids: Set<pid_t>,
-        capturedWindows: [CapturedWindowFrame]
+        capturedWindows: [CapturedWindowFrame],
+        displayFrame: CGRect
     ) throws -> [CGRect] {
         var rects: [CGRect] = []
         for pid in pids.sorted() {
             try checkBudget()
+            let pidCaptured = capturedWindows.filter { $0.pid == pid }
+            let pidCapturedIDs = Set(pidCaptured.map { $0.windowID })
             let axApp = AXUIElementCreateApplication(pid)
             guard let rawWindows = try strictAttribute(axApp, kAXWindowsAttribute, pid: pid) else {
                 // App exposes no AXWindows attribute: mask any captured windows of this pid in full.
-                for cw in capturedWindows where cw.pid == pid {
+                for cw in pidCaptured {
                     rects.append(cw.frame)
                 }
                 continue
@@ -612,14 +626,21 @@ private struct LiveSensitiveFieldInspector: SensitiveFieldInspector {
             guard let axWindows = rawWindows as? [AXUIElement] else {
                 throw MaskingError.incompleteInspection("malformed AXWindows for pid \(pid)")
             }
-            var inspectedFrames: [CGRect] = []
+            var inspectedWindows: [InspectedAxWindow] = []
             var visited = Set<AxRef>()
             var count = 0
             for window in axWindows {
                 try checkBudget()
+                let winID = axWindowID(window)
                 let winFrame = try strictFrame(window, pid: pid)
+                // Skip windows on another display that cannot contribute pixels
+                // to the captured display (unless their id is in pidCaptured).
+                if let winFrame, !winFrame.intersects(displayFrame),
+                   (winID == nil || !pidCapturedIDs.contains(winID!)) {
+                    continue
+                }
                 if let winFrame, winFrame.width > 0, winFrame.height > 0 {
-                    inspectedFrames.append(winFrame)
+                    inspectedWindows.append(InspectedAxWindow(windowID: winID, frame: winFrame))
                 }
                 try walk(
                     window,
@@ -631,10 +652,9 @@ private struct LiveSensitiveFieldInspector: SensitiveFieldInspector {
                     rects: &rects
                 )
             }
-            // Any captured window of this pid that did not match an inspected
-            // AX window root is masked in full so uninspected pixels never leak.
-            let pidCaptured = capturedWindows.filter { $0.pid == pid }
-            rects.append(contentsOf: unmatchedCapturedFrames(captured: pidCaptured, inspectedAxFrames: inspectedFrames))
+            // Any captured window of this pid that could not be unambiguously
+            // matched to an inspected AX root is masked in full.
+            rects.append(contentsOf: unmatchedCapturedFrames(captured: pidCaptured, inspected: inspectedWindows))
         }
         return rects
     }
@@ -763,7 +783,9 @@ func screenshot() throws -> [String: Any] {
                     config.backgroundColor = CGColor.black
                     config.width = display.width
                     config.height = display.height
-                    config.showsCursor = true
+                    // Keep cursor out of scoped confirming captures so pointer
+                    // movement does not perturb pixel-stability verification.
+                    config.showsCursor = false
                     do {
                         let (maskedImage, maskedCount) = try await captureAndMaskScreenshot(
                             displayFrame: display.frame,

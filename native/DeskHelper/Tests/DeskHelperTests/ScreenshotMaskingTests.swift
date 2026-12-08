@@ -13,7 +13,8 @@ private final class SequenceInspector: SensitiveFieldInspector {
 
     func sensitiveRects(
         for pids: Set<pid_t>,
-        capturedWindows: [CapturedWindowFrame]
+        capturedWindows: [CapturedWindowFrame],
+        displayFrame: CGRect
     ) throws -> [CGRect] {
         let next = responses.count > 1 ? responses.removeFirst() : responses[0]
         switch next {
@@ -183,15 +184,26 @@ final class ScreenshotMaskingTests: XCTestCase {
         XCTAssertGreaterThan(safe.2, 200)
     }
 
-    func testUnmatchedCapturedWindowIsReturnedForFullMasking() {
-        let win1 = CapturedWindowFrame(windowID: 1, pid: 100, frame: CGRect(x: 10, y: 10, width: 200, height: 150))
-        let win2 = CapturedWindowFrame(windowID: 2, pid: 100, frame: CGRect(x: 250, y: 50, width: 180, height: 120))
-        // Only win1 was exposed via AXWindows; win2 must be masked in full.
-        let unmatched = unmatchedCapturedFrames(
-            captured: [win1, win2],
-            inspectedAxFrames: [CGRect(x: 11, y: 10, width: 200, height: 150)]
+    func testUnmatchedAndAmbiguousCapturedWindowsAreMaskedInFull() {
+        let sameFrame = CGRect(x: 10, y: 10, width: 200, height: 150)
+        let win1 = CapturedWindowFrame(windowID: 1, pid: 100, frame: sameFrame)
+        let win2 = CapturedWindowFrame(windowID: 2, pid: 100, frame: sameFrame)
+        // With exact windowID: win1 matches AX1, while overlapping win2 (no AX root) is masked in full.
+        XCTAssertEqual(
+            unmatchedCapturedFrames(
+                captured: [win1, win2],
+                inspected: [InspectedAxWindow(windowID: 1, frame: sameFrame)]
+            ),
+            [win2.frame]
         )
-        XCTAssertEqual(unmatched, [win2.frame])
+        // Without windowID: overlapping same-frame windows are ambiguous, so BOTH are masked in full.
+        XCTAssertEqual(
+            unmatchedCapturedFrames(
+                captured: [win1, win2],
+                inspected: [InspectedAxWindow(windowID: nil, frame: sameFrame)]
+            ),
+            [win1.frame, win2.frame]
+        )
     }
 
     func testNonZeroDisplayOriginCoordinateMapping() {
@@ -201,11 +213,12 @@ final class ScreenshotMaskingTests: XCTestCase {
         XCTAssertEqual(px, CGRect(x: 40, y: 40, width: 80, height: 40))
     }
 
-    func testDiscardsImageOnEnumerationFailureAccessibilityOffIncompleteOrGeometryShift() async throws {
+    func testDiscardsImageOnEnumerationFailureAccessibilityOffIncompleteShiftOrPixelBounce() async throws {
         let displayFrame = CGRect(x: 0, y: 0, width: 200, height: 100)
         let winBefore = CapturedWindowFrame(windowID: 7, pid: 100, frame: CGRect(x: 10, y: 10, width: 100, height: 80))
         let winMoved = CapturedWindowFrame(windowID: 7, pid: 100, frame: CGRect(x: 30, y: 10, width: 100, height: 80))
-        let img = try makeSolidImage(width: 200, height: 100, r: 1, g: 1, b: 1)
+        let imgA = try makeSolidImage(width: 200, height: 100, r: 1, g: 1, b: 1)
+        let imgB = try makeSolidImage(width: 200, height: 100, r: 0.9, g: 1, b: 1)
 
         // Window enumeration failure (nil) before capture must NOT look empty.
         do {
@@ -215,7 +228,7 @@ final class ScreenshotMaskingTests: XCTestCase {
                 capturedWindowsAfter: { nil },
                 accessibilityTrusted: { true },
                 inspector: SequenceInspector([.success([])]),
-                capture: { img }
+                capture: { imgA }
             )
             XCTFail("expected incompleteInspection")
         } catch let err as MaskingError {
@@ -230,7 +243,7 @@ final class ScreenshotMaskingTests: XCTestCase {
                 capturedWindowsAfter: { [winBefore] },
                 accessibilityTrusted: { false },
                 inspector: SequenceInspector([.success([])]),
-                capture: { img }
+                capture: { imgA }
             )
             XCTFail("expected accessibilityUnavailable")
         } catch let err as MaskingError {
@@ -245,7 +258,7 @@ final class ScreenshotMaskingTests: XCTestCase {
                 capturedWindowsAfter: { [winBefore] },
                 accessibilityTrusted: { true },
                 inspector: SequenceInspector([.failure(.incompleteInspection("AX error"))]),
-                capture: { img }
+                capture: { imgA }
             )
             XCTFail("expected incompleteInspection")
         } catch let err as MaskingError {
@@ -260,7 +273,7 @@ final class ScreenshotMaskingTests: XCTestCase {
                 capturedWindowsAfter: { [winMoved] },
                 accessibilityTrusted: { true },
                 inspector: SequenceInspector([.success([])]),
-                capture: { img }
+                capture: { imgA }
             )
             XCTFail("expected windowsChanged")
         } catch let err as MaskingError {
@@ -278,9 +291,33 @@ final class ScreenshotMaskingTests: XCTestCase {
                     .success([CGRect(x: 20, y: 20, width: 60, height: 20)]),
                     .success([CGRect(x: 20, y: 40, width: 60, height: 20)]),
                 ]),
-                capture: { img }
+                capture: { imgA }
             )
             XCTFail("expected windowsChanged when sensitive field scrolled")
+        } catch let err as MaskingError {
+            XCTAssertEqual(err, .windowsChanged)
+        }
+
+        // Sensitive field bounced back to its starting position before the
+        // second AX walk: endpoint rects match, but confirming capture pixels
+        // differ -> frame is discarded.
+        var captures = 0
+        do {
+            _ = try await captureAndMaskScreenshot(
+                displayFrame: displayFrame,
+                capturedWindowsBefore: [winBefore],
+                capturedWindowsAfter: { [winBefore] },
+                accessibilityTrusted: { true },
+                inspector: SequenceInspector([
+                    .success([CGRect(x: 20, y: 20, width: 60, height: 20)]),
+                    .success([CGRect(x: 20, y: 20, width: 60, height: 20)]),
+                ]),
+                capture: {
+                    captures += 1
+                    return captures == 1 ? imgA : imgB
+                }
+            )
+            XCTFail("expected windowsChanged when confirming frame pixels differ")
         } catch let err as MaskingError {
             XCTAssertEqual(err, .windowsChanged)
         }

@@ -5,14 +5,20 @@
 // drawn whole — including areas whose elements the scoped Accessibility
 // snapshot left out because another app covered their centre (`shownInScope`).
 //
-// Masking therefore inspects the full Accessibility tree of every captured
-// approved window (never skipping covered elements) BOTH before and after
-// capture, ensures every captured window is covered by an inspected
-// Accessibility window (or masks unmatched captured windows in full), checks
-// that neither window frames nor sensitive-field geometry shifted during the
-// capture, and blacks out every sensitive field across the whole captured
-// image. Whenever Accessibility is off, window enumeration fails, inspection
-// is incomplete or times out, or layout shifts, the image is discarded.
+// Masking therefore:
+//   1. Inspects the full Accessibility tree of every captured approved window
+//      on the captured display (ignoring occlusion, never skipping covered
+//      elements) before and after capture;
+//   2. Matches every captured window by CGWindowID (or strict 1-to-1
+//      unambiguous frame match) to an inspected AX root, masking any unmatched
+//      or ambiguous captured window in full;
+//   3. Captures a confirming frame after the second AX walk and verifies
+//      pixel-exact equality between the two frames, so a field that scrolled
+//      or animated during capture and returned before the second AX walk
+//      cannot slip past endpoint geometry checks;
+//   4. Blacks out every sensitive field across the whole captured image,
+//      discarding the image whenever Accessibility is off, window enumeration
+//      fails, inspection is incomplete, or geometry/pixels are unstable.
 
 import CoreGraphics
 import Foundation
@@ -28,6 +34,18 @@ public struct CapturedWindowFrame: Equatable {
     public init(windowID: CGWindowID, pid: pid_t, frame: CGRect) {
         self.windowID = windowID
         self.pid = pid
+        self.frame = frame
+    }
+}
+
+/// An Accessibility window root that was walked completely during masking,
+/// carrying its `CGWindowID` when available plus its screen frame.
+public struct InspectedAxWindow: Equatable {
+    public let windowID: CGWindowID?
+    public let frame: CGRect
+
+    public init(windowID: CGWindowID?, frame: CGRect) {
+        self.windowID = windowID
         self.frame = frame
     }
 }
@@ -102,21 +120,58 @@ public func windowFramesMatch(_ a: CGRect, _ b: CGRect, tolerance: CGFloat = 2.0
         && abs(a.size.height - b.size.height) <= tolerance
 }
 
-/// Captured windows that had no matching inspected AXWindow root and therefore
-/// must be masked in full so no uninspected pixels can escape.
+/// Captured windows that cannot be uniquely matched to an inspected AX window
+/// root (preferring exact `CGWindowID` matching, and requiring an unambiguous
+/// 1-to-1 frame match only when `windowID` is unavailable) and therefore must
+/// be masked in full so no uninspected or overlapping window can expose pixels.
 public func unmatchedCapturedFrames(
     captured: [CapturedWindowFrame],
-    inspectedAxFrames: [CGRect]
+    inspected: [InspectedAxWindow]
 ) -> [CGRect] {
-    captured.compactMap { win in
-        inspectedAxFrames.contains(where: { windowFramesMatch(win.frame, $0) }) ? nil : win.frame
+    var matchedCaptured = Set<Int>()
+    var usedInspected = Set<Int>()
+
+    // Pass 1: exact CGWindowID match (unambiguous by construction).
+    for (ci, win) in captured.enumerated() {
+        if let ai = inspected.indices.first(where: { !usedInspected.contains($0) && inspected[$0].windowID == win.windowID }) {
+            matchedCaptured.insert(ci)
+            usedInspected.insert(ai)
+        }
     }
+
+    // Pass 2: for inspected AX windows without a CGWindowID, accept only a
+    // strict 1-to-1 unambiguous frame match; any overlap or ambiguity leaves
+    // the captured window(s) unmatched so they are masked in full.
+    let remainingCaptured = captured.indices.filter { !matchedCaptured.contains($0) }
+    let remainingInspected = inspected.indices.filter { !usedInspected.contains($0) && inspected[$0].windowID == nil }
+    var axCandidatesByCaptured: [Int: [Int]] = [:]
+    var capturedCandidatesByAx: [Int: [Int]] = [:]
+    for ci in remainingCaptured {
+        for ai in remainingInspected where windowFramesMatch(captured[ci].frame, inspected[ai].frame) {
+            axCandidatesByCaptured[ci, default: []].append(ai)
+            capturedCandidatesByAx[ai, default: []].append(ci)
+        }
+    }
+    for ci in remainingCaptured {
+        if let axs = axCandidatesByCaptured[ci], axs.count == 1,
+           let ai = axs.first,
+           capturedCandidatesByAx[ai]?.count == 1 {
+            matchedCaptured.insert(ci)
+            usedInspected.insert(ai)
+        }
+    }
+
+    return captured.indices
+        .filter { !matchedCaptured.contains($0) }
+        .map { captured[$0].frame }
 }
 
-/// Canonical deterministic ordering of rectangles for before/after equality.
-public func normalizeMaskRects(_ rects: [CGRect]) -> [CGRect] {
+/// Canonical deterministic ordering of rectangles intersecting `displayFrame`
+/// for before/after equality checks.
+public func normalizeMaskRects(_ rects: [CGRect], displayFrame: CGRect) -> [CGRect] {
     rects
-        .filter { $0.width > 0 && $0.height > 0 }
+        .map { $0.intersection(displayFrame) }
+        .filter { !$0.isNull && $0.width > 0 && $0.height > 0 }
         .sorted { a, b in
             if a.origin.x != b.origin.x { return a.origin.x < b.origin.x }
             if a.origin.y != b.origin.y { return a.origin.y < b.origin.y }
@@ -135,12 +190,13 @@ public enum MaskingError: Error, Equatable {
 }
 
 /// Reads all sensitive-field (and any unmatched-window) screen rectangles
-/// across the full Accessibility tree of every captured window (including
-/// parts covered by other apps).
+/// across the full Accessibility tree of every captured window on
+/// `displayFrame` (including parts covered by other apps).
 public protocol SensitiveFieldInspector {
     func sensitiveRects(
         for pids: Set<pid_t>,
-        capturedWindows: [CapturedWindowFrame]
+        capturedWindows: [CapturedWindowFrame],
+        displayFrame: CGRect
     ) throws -> [CGRect]
 }
 
@@ -166,6 +222,48 @@ public func mapScreenRectToImagePixels(
     let maxY = min(CGFloat(imageHeight), ceil((rect.maxY - displayFrame.minY) * scaleY))
     guard maxX > minX, maxY > minY else { return nil }
     return CGRect(x: minX, y: minY, width: maxX - minX, height: maxY - minY)
+}
+
+/// Render `image` into a normalized 8-bit RGBA byte buffer for exact pixel
+/// comparison across confirming captures.
+private func rgbaBytes(of image: CGImage) throws -> [UInt8] {
+    let width = image.width
+    let height = image.height
+    guard width > 0, height > 0 else {
+        throw MaskingError.renderFailed("screenshot has zero dimensions")
+    }
+    let bytesPerRow = width * 4
+    var pixels = [UInt8](repeating: 0, count: bytesPerRow * height)
+    let colorSpace = CGColorSpaceCreateDeviceRGB()
+    let bitmapInfo = CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.premultipliedLast.rawValue
+    let drawn: Bool = pixels.withUnsafeMutableBytes { raw in
+        guard let ctx = CGContext(
+            data: raw.baseAddress,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: bytesPerRow,
+            space: colorSpace,
+            bitmapInfo: bitmapInfo
+        ) else {
+            return false
+        }
+        ctx.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+        return true
+    }
+    guard drawn else {
+        throw MaskingError.renderFailed("could not normalize captured pixels")
+    }
+    return pixels
+}
+
+/// True iff `a` and `b` have identical dimensions and pixel-for-pixel RGBA
+/// content.
+public func imagesHaveIdenticalPixels(_ a: CGImage, _ b: CGImage) throws -> Bool {
+    guard a.width == b.width, a.height == b.height else { return false }
+    let bytesA = try rgbaBytes(of: a)
+    let bytesB = try rgbaBytes(of: b)
+    return bytesA == bytesB
 }
 
 /// Paint every rectangle in `screenRects` solid opaque black onto a copy of
@@ -217,11 +315,14 @@ public func blackOutRects(
 }
 
 /// Capture and mask all sensitive fields across every captured approved window
-/// in a scoped macOS screenshot. Inspects window frames and sensitive-field
-/// geometry on BOTH sides of capture, failing closed (discarding the image)
-/// whenever window enumeration fails, Accessibility is unavailable, inspection
-/// is incomplete, or either window frames or sensitive fields shifted during
-/// capture.
+/// in a scoped macOS screenshot:
+///   1. Enumerates windows and inspects AX sensitive fields BEFORE capture;
+///   2. Captures `frame1`;
+///   3. Re-enumerates windows and re-inspects AX sensitive fields AFTER `frame1`;
+///   4. Captures a confirming `frame2` and verifies pixel-exact equality with
+///      `frame1` so a field that scrolled/animated during `frame1` and returned
+///      before the second AX walk is caught and discarded;
+///   5. Blacks out all verified sensitive rectangles on `frame1`.
 public func captureAndMaskScreenshot(
     displayFrame: CGRect,
     capturedWindowsBefore: [CapturedWindowFrame]?,
@@ -239,9 +340,12 @@ public func captureAndMaskScreenshot(
     let pids = Set(before.map { $0.pid })
     let rectsBefore = before.isEmpty
         ? []
-        : normalizeMaskRects(try inspector.sensitiveRects(for: pids, capturedWindows: before))
+        : normalizeMaskRects(
+            try inspector.sensitiveRects(for: pids, capturedWindows: before, displayFrame: displayFrame),
+            displayFrame: displayFrame
+        )
 
-    let rawImage = try await capture()
+    let frame1 = try await capture()
 
     guard accessibilityTrusted() else {
         throw MaskingError.accessibilityUnavailable
@@ -252,12 +356,26 @@ public func captureAndMaskScreenshot(
     guard after == before else {
         throw MaskingError.windowsChanged
     }
-    if before.isEmpty {
-        return (rawImage, 0)
-    }
-    let rectsAfter = normalizeMaskRects(try inspector.sensitiveRects(for: pids, capturedWindows: after))
+    let rectsAfter = before.isEmpty
+        ? []
+        : normalizeMaskRects(
+            try inspector.sensitiveRects(for: pids, capturedWindows: after, displayFrame: displayFrame),
+            displayFrame: displayFrame
+        )
     guard rectsAfter == rectsBefore else {
         throw MaskingError.windowsChanged
     }
-    return try blackOutRects(in: rawImage, screenRects: rectsAfter, displayFrame: displayFrame)
+
+    // Confirming capture after the second AX walk: if pixels changed (e.g. a
+    // sensitive field scrolled during `frame1` and bounced back before the
+    // second AX walk), discard the frame rather than certifying stale masks.
+    let frame2 = try await capture()
+    guard try imagesHaveIdenticalPixels(frame1, frame2) else {
+        throw MaskingError.windowsChanged
+    }
+
+    if before.isEmpty {
+        return (frame1, 0)
+    }
+    return try blackOutRects(in: frame1, screenRects: rectsAfter, displayFrame: displayFrame)
 }
