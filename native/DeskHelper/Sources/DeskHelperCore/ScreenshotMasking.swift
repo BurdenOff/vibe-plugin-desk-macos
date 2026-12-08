@@ -88,12 +88,22 @@ public let sensitiveTextInputRoles: Set<String> = [
 ]
 
 /// Matches fields labelled as holding passwords, tokens, keys, codes or card
-/// numbers (same vocabulary as `vibe-plugin-desk-windows`).
+/// numbers (same vocabulary as `vibe-plugin-desk-windows`, plus camelCase and
+/// whitespace variants like `PINCode`, `pinCode`, `Pass Code`).
+private let camelBoundaryRegex: NSRegularExpression = {
+    return try! NSRegularExpression(pattern: #"([a-z])([A-Z])|([A-Z]+)([A-Z][a-z])"#, options: [])
+}()
+
 private let secretNameRegex: NSRegularExpression = {
-    let pattern = #"pass(word|phrase|code)|secret|token|api.?key|otp|one.?time|card.?(number|no)|cvv|cvc|security.?code|pin\b"#
+    let pattern = #"pass.?(word|phrase|code)|secret|token|api.?key|otp|one.?time|card.?(number|no)|cvv|cvc|security.?code|\bpin\b"#
     // Static pattern literal; compile once at startup.
     return try! NSRegularExpression(pattern: pattern, options: [.caseInsensitive])
 }()
+
+private func normalizeSecretLabel(_ text: String) -> String {
+    let range = NSRange(text.startIndex..<text.endIndex, in: text)
+    return camelBoundaryRegex.stringByReplacingMatches(in: text, options: [], range: range, withTemplate: "$1$3 $2$4")
+}
 
 /// Whether an Accessibility element holds sensitive input that must be blacked
 /// out in screenshots.
@@ -104,8 +114,9 @@ public func isSensitiveField(role: String?, subrole: String?, labels: [String?])
     guard let role, sensitiveTextInputRoles.contains(role) else { return false }
     for raw in labels {
         guard let text = raw, !text.isEmpty else { continue }
-        let range = NSRange(text.startIndex..<text.endIndex, in: text)
-        if secretNameRegex.firstMatch(in: text, options: [], range: range) != nil {
+        let normalized = normalizeSecretLabel(text)
+        let range = NSRange(normalized.startIndex..<normalized.endIndex, in: normalized)
+        if secretNameRegex.firstMatch(in: normalized, options: [], range: range) != nil {
             return true
         }
     }
@@ -360,9 +371,11 @@ public func blackOutRects(
 /// Capture and mask all sensitive fields across every captured approved window
 /// in a scoped macOS screenshot:
 ///   1. Enumerates windows and inspects AX sensitive fields BEFORE capture;
-///   2. Captures `frame1`;
-///   3. Re-enumerates windows and re-inspects AX sensitive fields AFTER `frame1`;
-///   4. Captures a confirming `frame2` and compares pixels against `frame1`:
+///   2. Captures `frame1`, waits `confirmDelayNanoseconds` (e.g. >2 display
+///      vsync frames on live macOS so any AX-ahead-of-compositor update has
+///      flushed to WindowServer), and captures a confirming `frame2`;
+///   3. Re-enumerates windows and re-inspects AX sensitive fields AFTER `frame2`;
+///   4. Compares `frame1` and `frame2` pixel-for-pixel:
 ///      - If pixels outside tracked windows changed, always discard (`windowsChanged`);
 ///      - If pixels inside a tracked window changed and `maskUnstableWindowsOnFinalAttempt`
 ///        is `false`, throw `windowsChanged` so the caller retries;
@@ -377,6 +390,7 @@ public func captureAndMaskScreenshot(
     accessibilityTrusted: () -> Bool,
     inspector: SensitiveFieldInspector,
     maskUnstableWindowsOnFinalAttempt: Bool = false,
+    confirmDelayNanoseconds: UInt64 = 0,
     capture: () async throws -> CGImage
 ) async throws -> (image: CGImage, maskedCount: Int) {
     guard accessibilityTrusted() else {
@@ -394,6 +408,10 @@ public func captureAndMaskScreenshot(
         )
 
     let frame1 = try await capture()
+    if !before.isEmpty && confirmDelayNanoseconds > 0 {
+        try await Task.sleep(nanoseconds: confirmDelayNanoseconds)
+    }
+    let frame2 = try await capture()
 
     guard accessibilityTrusted() else {
         throw MaskingError.accessibilityUnavailable
@@ -414,8 +432,6 @@ public func captureAndMaskScreenshot(
         throw MaskingError.windowsChanged
     }
 
-    // Confirming capture after the second AX walk.
-    let frame2 = try await capture()
     let stability = try compareFramesAgainstWindows(frame1, frame2, windows: before, displayFrame: displayFrame)
     if stability.untrackedPixelsChanged {
         throw MaskingError.windowsChanged
@@ -434,7 +450,7 @@ public func captureAndMaskScreenshot(
     }
 
     if before.isEmpty {
-        return (frame1, 0)
+        return (frame2, 0)
     }
-    return try blackOutRects(in: frame1, screenRects: finalMasks, displayFrame: displayFrame)
+    return try blackOutRects(in: frame2, screenRects: finalMasks, displayFrame: displayFrame)
 }

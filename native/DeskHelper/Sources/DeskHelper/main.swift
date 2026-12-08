@@ -742,9 +742,12 @@ private struct LiveSensitiveFieldInspector: SensitiveFieldInspector {
                 try strictString(element, "AXIdentifier", pid: pid),
                 try strictString(element, kAXHelpAttribute, pid: pid),
             ]
-            // Also inspect a linked label element exposed via AXTitleUIElement.
-            if let titleElRaw = try strictAttribute(element, kAXTitleUIElementAttribute, pid: pid),
-               CFGetTypeID(titleElRaw) == AXUIElementGetTypeID() {
+            // Also inspect a linked label element exposed via AXTitleUIElement;
+            // fail closed if the attribute is present with an unexpected type.
+            if let titleElRaw = try strictAttribute(element, kAXTitleUIElementAttribute, pid: pid) {
+                guard CFGetTypeID(titleElRaw) == AXUIElementGetTypeID() else {
+                    throw MaskingError.incompleteInspection("malformed AXTitleUIElement for pid \(pid)")
+                }
                 let titleEl = titleElRaw as! AXUIElement
                 if let v = try strictAttribute(titleEl, kAXValueAttribute, pid: pid) as? String {
                     labels.append(v)
@@ -879,20 +882,42 @@ func screenshot() throws -> [String: Any] {
                     let cgBefore = capturedWindowFrames(for: approvedPids, on: display.frame)
                     let verifiedBefore: [CapturedWindowFrame]?
                     var includedSCWindows: [SCWindow] = []
+                    var inventoryDisagreed = false
                     if let cgBefore {
                         let cgById = Dictionary(uniqueKeysWithValues: cgBefore.map { ($0.windowID, $0) })
                         var included: [CapturedWindowFrame] = []
+                        var matchedIDs = Set<CGWindowID>()
                         for scWin in allApprovedSCWindows {
-                            if let cgWin = cgById[scWin.windowID],
-                               windowFramesMatch(cgWin.frame, scWin.frame) {
-                                included.append(cgWin)
-                                includedSCWindows.append(scWin)
+                            let onDisplay = scWin.frame.intersects(display.frame)
+                            if let cgWin = cgById[scWin.windowID] {
+                                if windowFramesMatch(cgWin.frame, scWin.frame) {
+                                    included.append(cgWin)
+                                    includedSCWindows.append(scWin)
+                                    matchedIDs.insert(scWin.windowID)
+                                } else {
+                                    inventoryDisagreed = true
+                                }
+                            } else if onDisplay && scWin.frame.width > 0 && scWin.frame.height > 0 {
+                                inventoryDisagreed = true
                             }
+                        }
+                        if matchedIDs.count != cgBefore.count {
+                            inventoryDisagreed = true
                         }
                         included.sort { $0.windowID < $1.windowID }
                         verifiedBefore = included
                     } else {
                         verifiedBefore = nil
+                    }
+                    if inventoryDisagreed {
+                        if attempt >= 2 {
+                            throw HelperError(
+                                code: "HELPER_FAILED",
+                                message: "approved windows kept changing between window inventories while masking; try again"
+                            )
+                        }
+                        try await Task.sleep(nanoseconds: 100_000_000)
+                        continue
                     }
                     let includedIDs = Set(includedSCWindows.map { $0.windowID })
                     let filter = includedSCWindows.isEmpty
@@ -921,6 +946,7 @@ func screenshot() throws -> [String: Any] {
                             accessibilityTrusted: { AXIsProcessTrusted() },
                             inspector: inspector,
                             maskUnstableWindowsOnFinalAttempt: attempt >= 2,
+                            confirmDelayNanoseconds: 35_000_000,
                             capture: {
                                 if let filter {
                                     return try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
