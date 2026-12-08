@@ -508,10 +508,11 @@ private struct AxRef: Hashable {
 
 /// On-screen windows belonging to `pids` that intersect `displayFrame`, sorted
 /// deterministically by window id for before/after geometry checks (BOFF-18783).
-func capturedWindowFrames(for pids: Set<pid_t>, on displayFrame: CGRect) -> [CapturedWindowFrame] {
-    guard !pids.isEmpty,
-          let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
-        return []
+/// Returns `nil` if window enumeration fails (never masquerading as empty).
+func capturedWindowFrames(for pids: Set<pid_t>, on displayFrame: CGRect) -> [CapturedWindowFrame]? {
+    if pids.isEmpty { return [] }
+    guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+        return nil
     }
     var frames: [CapturedWindowFrame] = []
     for info in list {
@@ -532,9 +533,66 @@ func capturedWindowFrames(for pids: Set<pid_t>, on displayFrame: CGRect) -> [Cap
 /// Walks the FULL Accessibility tree of every captured approved application
 /// (never skipping elements covered by another app's window) so sensitive
 /// fields across the entire captured window are masked (BOFF-18783).
+/// Fails closed on AX errors, malformed attributes, cancellation, or deadline
+/// expiry, and masks in full any captured window that has no matching AX root.
 private struct LiveSensitiveFieldInspector: SensitiveFieldInspector {
     private static let maxNodesPerApp = 20_000
     private static let maxDepth = 48
+
+    let requestId: Int
+    let deadline: Date
+
+    private func checkBudget() throws {
+        if isCancelled(requestId) {
+            throw MaskingError.cancelled
+        }
+        if Date() > deadline {
+            throw MaskingError.incompleteInspection("Accessibility masking inspection timed out")
+        }
+    }
+
+    /// Strict AX attribute reader: returns nil only when the attribute is
+    /// legitimately absent, and throws `incompleteInspection` on failed reads.
+    private func strictAttribute(_ element: AXUIElement, _ name: String, pid: pid_t) throws -> AnyObject? {
+        var value: AnyObject?
+        let err = AXUIElementCopyAttributeValue(element, name as CFString, &value)
+        switch err {
+        case .success:
+            return value
+        case .attributeUnsupported, .noValue, .notImplemented:
+            return nil
+        default:
+            throw MaskingError.incompleteInspection(
+                "Accessibility read of \(name) failed for pid \(pid) (AXError \(err.rawValue))"
+            )
+        }
+    }
+
+    private func strictString(_ element: AXUIElement, _ name: String, pid: pid_t) throws -> String? {
+        guard let value = try strictAttribute(element, name, pid: pid) else { return nil }
+        guard let str = value as? String else {
+            throw MaskingError.incompleteInspection("malformed string for \(name) in pid \(pid)")
+        }
+        return str
+    }
+
+    private func strictFrame(_ element: AXUIElement, pid: pid_t) throws -> CGRect? {
+        guard let posVal = try strictAttribute(element, kAXPositionAttribute, pid: pid),
+              let sizeVal = try strictAttribute(element, kAXSizeAttribute, pid: pid) else {
+            return nil
+        }
+        guard CFGetTypeID(posVal) == AXValueGetTypeID(),
+              CFGetTypeID(sizeVal) == AXValueGetTypeID() else {
+            throw MaskingError.incompleteInspection("malformed AX frame type in pid \(pid)")
+        }
+        var position = CGPoint.zero
+        var size = CGSize.zero
+        guard AXValueGetValue(posVal as! AXValue, .cgPoint, &position),
+              AXValueGetValue(sizeVal as! AXValue, .cgSize, &size) else {
+            throw MaskingError.incompleteInspection("malformed AX frame in pid \(pid)")
+        }
+        return CGRect(origin: position, size: size)
+    }
 
     func sensitiveRects(
         for pids: Set<pid_t>,
@@ -542,24 +600,27 @@ private struct LiveSensitiveFieldInspector: SensitiveFieldInspector {
     ) throws -> [CGRect] {
         var rects: [CGRect] = []
         for pid in pids.sorted() {
+            try checkBudget()
             let axApp = AXUIElementCreateApplication(pid)
-            var rawWindows: AnyObject?
-            let winErr = AXUIElementCopyAttributeValue(axApp, kAXWindowsAttribute as CFString, &rawWindows)
-            guard winErr == .success else {
-                throw MaskingError.incompleteInspection(
-                    "could not read Accessibility windows for pid \(pid) (AXError \(winErr.rawValue))"
-                )
+            guard let rawWindows = try strictAttribute(axApp, kAXWindowsAttribute, pid: pid) else {
+                // App exposes no AXWindows attribute: mask any captured windows of this pid in full.
+                for cw in capturedWindows where cw.pid == pid {
+                    rects.append(cw.frame)
+                }
+                continue
             }
-            let axWindows = (rawWindows as? [AXUIElement]) ?? []
-            if axWindows.isEmpty && capturedWindows.contains(where: { $0.pid == pid }) {
-                throw MaskingError.incompleteInspection(
-                    "captured app pid \(pid) exposed no Accessibility windows"
-                )
+            guard let axWindows = rawWindows as? [AXUIElement] else {
+                throw MaskingError.incompleteInspection("malformed AXWindows for pid \(pid)")
             }
+            var inspectedFrames: [CGRect] = []
             var visited = Set<AxRef>()
             var count = 0
             for window in axWindows {
-                let winFrame = frame(of: window)
+                try checkBudget()
+                let winFrame = try strictFrame(window, pid: pid)
+                if let winFrame, winFrame.width > 0, winFrame.height > 0 {
+                    inspectedFrames.append(winFrame)
+                }
                 try walk(
                     window,
                     depth: 0,
@@ -570,6 +631,10 @@ private struct LiveSensitiveFieldInspector: SensitiveFieldInspector {
                     rects: &rects
                 )
             }
+            // Any captured window of this pid that did not match an inspected
+            // AX window root is masked in full so uninspected pixels never leak.
+            let pidCaptured = capturedWindows.filter { $0.pid == pid }
+            rects.append(contentsOf: unmatchedCapturedFrames(captured: pidCaptured, inspectedAxFrames: inspectedFrames))
         }
         return rects
     }
@@ -583,6 +648,7 @@ private struct LiveSensitiveFieldInspector: SensitiveFieldInspector {
         count: inout Int,
         rects: inout [CGRect]
     ) throws {
+        try checkBudget()
         let key = AxRef(element: element)
         if visited.contains(key) { return }
         visited.insert(key)
@@ -592,17 +658,30 @@ private struct LiveSensitiveFieldInspector: SensitiveFieldInspector {
                 "Accessibility tree for pid \(pid) exceeded masking node limit"
             )
         }
-        let role = attribute(element, kAXRoleAttribute) as? String
-        let subrole = attribute(element, kAXSubroleAttribute) as? String
-        let labels: [String?] = [
-            attribute(element, kAXTitleAttribute) as? String,
-            attribute(element, kAXDescriptionAttribute) as? String,
-            attribute(element, "AXPlaceholderValue") as? String,
-            attribute(element, "AXIdentifier") as? String,
-            attribute(element, kAXHelpAttribute) as? String,
-        ]
+        let role = try strictString(element, kAXRoleAttribute, pid: pid)
+        let subrole = try strictString(element, kAXSubroleAttribute, pid: pid)
+        var labels: [String?] = []
+        if let role, sensitiveTextInputRoles.contains(role) {
+            labels = [
+                try strictString(element, kAXTitleAttribute, pid: pid),
+                try strictString(element, kAXDescriptionAttribute, pid: pid),
+                try strictString(element, "AXPlaceholderValue", pid: pid),
+                try strictString(element, "AXIdentifier", pid: pid),
+                try strictString(element, kAXHelpAttribute, pid: pid),
+            ]
+            // Also inspect a linked label element exposed via AXTitleUIElement.
+            if let titleElRaw = try strictAttribute(element, kAXTitleUIElementAttribute, pid: pid),
+               CFGetTypeID(titleElRaw) == AXUIElementGetTypeID() {
+                let titleEl = titleElRaw as! AXUIElement
+                if let v = try strictAttribute(titleEl, kAXValueAttribute, pid: pid) as? String {
+                    labels.append(v)
+                }
+                labels.append(try strictString(titleEl, kAXTitleAttribute, pid: pid))
+                labels.append(try strictString(titleEl, kAXDescriptionAttribute, pid: pid))
+            }
+        }
         if isSensitiveField(role: role, subrole: subrole, labels: labels) {
-            if let rect = frame(of: element), rect.width > 0, rect.height > 0 {
+            if let rect = try strictFrame(element, pid: pid), rect.width > 0, rect.height > 0 {
                 rects.append(rect)
             } else if let windowFrame, windowFrame.width > 0, windowFrame.height > 0 {
                 rects.append(windowFrame)
@@ -612,29 +691,27 @@ private struct LiveSensitiveFieldInspector: SensitiveFieldInspector {
                 )
             }
         }
-        var childVal: AnyObject?
-        let childErr = AXUIElementCopyAttributeValue(element, kAXChildrenAttribute as CFString, &childVal)
-        if childErr == .cannotComplete || childErr == .apiDisabled {
-            throw MaskingError.incompleteInspection(
-                "Accessibility read failed for pid \(pid) (AXError \(childErr.rawValue))"
-            )
-        }
-        if childErr == .success, let kids = childVal as? [AXUIElement], !kids.isEmpty {
-            if depth >= LiveSensitiveFieldInspector.maxDepth {
-                throw MaskingError.incompleteInspection(
-                    "Accessibility tree for pid \(pid) exceeded masking depth limit"
-                )
+        if let rawKids = try strictAttribute(element, kAXChildrenAttribute, pid: pid) {
+            guard let kids = rawKids as? [AXUIElement] else {
+                throw MaskingError.incompleteInspection("malformed AXChildren for pid \(pid)")
             }
-            for child in kids {
-                try walk(
-                    child,
-                    depth: depth + 1,
-                    pid: pid,
-                    windowFrame: windowFrame,
-                    visited: &visited,
-                    count: &count,
-                    rects: &rects
-                )
+            if !kids.isEmpty {
+                if depth >= LiveSensitiveFieldInspector.maxDepth {
+                    throw MaskingError.incompleteInspection(
+                        "Accessibility tree for pid \(pid) exceeded masking depth limit"
+                    )
+                }
+                for child in kids {
+                    try walk(
+                        child,
+                        depth: depth + 1,
+                        pid: pid,
+                        windowFrame: windowFrame,
+                        visited: &visited,
+                        count: &count,
+                        rects: &rects
+                    )
+                }
             }
         }
     }
@@ -645,6 +722,7 @@ func screenshot() throws -> [String: Any] {
         throw HelperError(code: "PERMISSION_DENIED", message: "Screen Recording access is off", permission: "screenRecording")
     }
     let scope = appScope
+    let requestId = currentRequest
     if scope != nil && !AXIsProcessTrusted() {
         throw HelperError(
             code: "PERMISSION_DENIED",
@@ -660,12 +738,17 @@ func screenshot() throws -> [String: Any] {
             if let scope {
                 // With an app scope (BOFF-18648, BOFF-18783) ScreenCaptureKit
                 // composes the approved apps' windows whole on black — even
-                // where another app covers them. Mask every sensitive field
-                // across the full captured windows (ignoring occlusion) and
-                // discard the image if masking cannot be verified.
-                let inspector = LiveSensitiveFieldInspector()
+                // where another app covers them. Inspect every captured
+                // approved window's full Accessibility tree before and after
+                // capture (ignoring occlusion) and discard the image if
+                // masking cannot be verified.
+                let deadline = Date().addingTimeInterval(10.0)
+                let inspector = LiveSensitiveFieldInspector(requestId: requestId, deadline: deadline)
                 var reply: [String: Any]?
                 for attempt in 0..<3 {
+                    if isCancelled(requestId) {
+                        throw HelperError(code: "CANCELLED", message: "cancelled")
+                    }
                     let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
                     guard let display = content.displays.first(where: { $0.displayID == CGMainDisplayID() }) ?? content.displays.first else {
                         throw HelperError(code: "HELPER_FAILED", message: "no display")
@@ -681,15 +764,16 @@ func screenshot() throws -> [String: Any] {
                     config.width = display.width
                     config.height = display.height
                     config.showsCursor = true
-                    let rawImage = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
                     do {
-                        let (maskedImage, maskedCount) = try maskCapturedScreenshot(
-                            image: rawImage,
+                        let (maskedImage, maskedCount) = try await captureAndMaskScreenshot(
                             displayFrame: display.frame,
                             capturedWindowsBefore: before,
                             capturedWindowsAfter: { capturedWindowFrames(for: approvedPids, on: display.frame) },
-                            accessibilityTrusted: AXIsProcessTrusted(),
-                            inspector: inspector
+                            accessibilityTrusted: { AXIsProcessTrusted() },
+                            inspector: inspector,
+                            capture: {
+                                try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
+                            }
                         )
                         let rep = NSBitmapImageRep(cgImage: maskedImage)
                         guard let png = rep.representation(using: .png, properties: [:]) else {
@@ -701,11 +785,13 @@ func screenshot() throws -> [String: Any] {
                             "fullWindowMasking": true,
                         ]
                         break
+                    } catch MaskingError.cancelled {
+                        throw HelperError(code: "CANCELLED", message: "cancelled")
                     } catch MaskingError.windowsChanged {
                         if attempt >= 2 {
                             throw HelperError(
                                 code: "HELPER_FAILED",
-                                message: "approved windows kept changing while masking sensitive fields; try again"
+                                message: "approved windows or sensitive fields kept changing while masking; try again"
                             )
                         }
                         try await Task.sleep(nanoseconds: 100_000_000)
@@ -745,29 +831,8 @@ func screenshot() throws -> [String: Any] {
                 config.width = display.width
                 config.height = display.height
                 config.showsCursor = true
-                let rawImage = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
-                var finalImage = rawImage
-                if AXIsProcessTrusted() {
-                    let regularPids = Set(
-                        NSWorkspace.shared.runningApplications
-                            .filter { $0.activationPolicy == .regular && $0.processIdentifier != ownPid }
-                            .map { $0.processIdentifier }
-                    )
-                    let inspector = LiveSensitiveFieldInspector()
-                    var allRects: [CGRect] = []
-                    for pid in regularPids {
-                        let frames = capturedWindowFrames(for: [pid], on: display.frame)
-                        if frames.isEmpty { continue }
-                        if let rects = try? inspector.sensitiveRects(for: [pid], capturedWindows: frames) {
-                            allRects.append(contentsOf: rects)
-                        }
-                    }
-                    if !allRects.isEmpty,
-                       let masked = try? blackOutRects(in: rawImage, screenRects: allRects, displayFrame: display.frame) {
-                        finalImage = masked.image
-                    }
-                }
-                let rep = NSBitmapImageRep(cgImage: finalImage)
+                let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
+                let rep = NSBitmapImageRep(cgImage: image)
                 guard let png = rep.representation(using: .png, properties: [:]) else {
                     throw HelperError(code: "HELPER_FAILED", message: "could not encode the screenshot")
                 }

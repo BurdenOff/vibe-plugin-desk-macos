@@ -6,10 +6,13 @@
 // snapshot left out because another app covered their centre (`shownInScope`).
 //
 // Masking therefore inspects the full Accessibility tree of every captured
-// approved window (never skipping covered elements) and blacks out every
-// secure or secret-named field across the whole captured image. If
-// Accessibility is off, any captured window cannot be inspected completely,
-// or an approved window changes while masking runs, the image is discarded.
+// approved window (never skipping covered elements) BOTH before and after
+// capture, ensures every captured window is covered by an inspected
+// Accessibility window (or masks unmatched captured windows in full), checks
+// that neither window frames nor sensitive-field geometry shifted during the
+// capture, and blacks out every sensitive field across the whole captured
+// image. Whenever Accessibility is off, window enumeration fails, inspection
+// is incomplete or times out, or layout shifts, the image is discarded.
 
 import CoreGraphics
 import Foundation
@@ -58,7 +61,7 @@ public func isElementVisibleInScope(
 }
 
 /// Roles of text/input controls whose labels are checked for secret names.
-private let textInputRoles: Set<String> = [
+public let sensitiveTextInputRoles: Set<String> = [
     "AXTextField",
     "AXTextArea",
     "AXComboBox",
@@ -79,7 +82,7 @@ public func isSensitiveField(role: String?, subrole: String?, labels: [String?])
     if role == "AXSecureTextField" || subrole == "AXSecureTextField" {
         return true
     }
-    guard let role, textInputRoles.contains(role) else { return false }
+    guard let role, sensitiveTextInputRoles.contains(role) else { return false }
     for raw in labels {
         guard let text = raw, !text.isEmpty else { continue }
         let range = NSRange(text.startIndex..<text.endIndex, in: text)
@@ -90,16 +93,50 @@ public func isSensitiveField(role: String?, subrole: String?, labels: [String?])
     return false
 }
 
+/// Whether a captured CGWindow frame matches an inspected AXWindow frame
+/// within a small point tolerance (to allow sub-point rounding differences).
+public func windowFramesMatch(_ a: CGRect, _ b: CGRect, tolerance: CGFloat = 2.0) -> Bool {
+    abs(a.origin.x - b.origin.x) <= tolerance
+        && abs(a.origin.y - b.origin.y) <= tolerance
+        && abs(a.size.width - b.size.width) <= tolerance
+        && abs(a.size.height - b.size.height) <= tolerance
+}
+
+/// Captured windows that had no matching inspected AXWindow root and therefore
+/// must be masked in full so no uninspected pixels can escape.
+public func unmatchedCapturedFrames(
+    captured: [CapturedWindowFrame],
+    inspectedAxFrames: [CGRect]
+) -> [CGRect] {
+    captured.compactMap { win in
+        inspectedAxFrames.contains(where: { windowFramesMatch(win.frame, $0) }) ? nil : win.frame
+    }
+}
+
+/// Canonical deterministic ordering of rectangles for before/after equality.
+public func normalizeMaskRects(_ rects: [CGRect]) -> [CGRect] {
+    rects
+        .filter { $0.width > 0 && $0.height > 0 }
+        .sorted { a, b in
+            if a.origin.x != b.origin.x { return a.origin.x < b.origin.x }
+            if a.origin.y != b.origin.y { return a.origin.y < b.origin.y }
+            if a.size.width != b.size.width { return a.size.width < b.size.width }
+            return a.size.height < b.size.height
+        }
+}
+
 /// Reasons a screenshot must be discarded rather than returned unmasked.
 public enum MaskingError: Error, Equatable {
     case accessibilityUnavailable
+    case cancelled
     case incompleteInspection(String)
     case windowsChanged
     case renderFailed(String)
 }
 
-/// Reads all sensitive-field screen rectangles across the full Accessibility
-/// tree of every captured window (including parts covered by other apps).
+/// Reads all sensitive-field (and any unmatched-window) screen rectangles
+/// across the full Accessibility tree of every captured window (including
+/// parts covered by other apps).
 public protocol SensitiveFieldInspector {
     func sensitiveRects(
         for pids: Set<pid_t>,
@@ -179,30 +216,48 @@ public func blackOutRects(
     return (out, masked)
 }
 
-/// Mask all sensitive fields across every captured approved window in a scoped
-/// macOS screenshot, failing closed (discarding the image) whenever full
-/// masking cannot be established.
-public func maskCapturedScreenshot(
-    image: CGImage,
+/// Capture and mask all sensitive fields across every captured approved window
+/// in a scoped macOS screenshot. Inspects window frames and sensitive-field
+/// geometry on BOTH sides of capture, failing closed (discarding the image)
+/// whenever window enumeration fails, Accessibility is unavailable, inspection
+/// is incomplete, or either window frames or sensitive fields shifted during
+/// capture.
+public func captureAndMaskScreenshot(
     displayFrame: CGRect,
-    capturedWindowsBefore: [CapturedWindowFrame],
-    capturedWindowsAfter: () -> [CapturedWindowFrame],
-    accessibilityTrusted: Bool,
-    inspector: SensitiveFieldInspector
-) throws -> (image: CGImage, maskedCount: Int) {
-    guard accessibilityTrusted else {
+    capturedWindowsBefore: [CapturedWindowFrame]?,
+    capturedWindowsAfter: () -> [CapturedWindowFrame]?,
+    accessibilityTrusted: () -> Bool,
+    inspector: SensitiveFieldInspector,
+    capture: () async throws -> CGImage
+) async throws -> (image: CGImage, maskedCount: Int) {
+    guard accessibilityTrusted() else {
         throw MaskingError.accessibilityUnavailable
     }
-    if capturedWindowsBefore.isEmpty {
-        guard capturedWindowsAfter().isEmpty else {
-            throw MaskingError.windowsChanged
-        }
-        return (image, 0)
+    guard let before = capturedWindowsBefore else {
+        throw MaskingError.incompleteInspection("could not enumerate on-screen windows before capture")
     }
-    let pids = Set(capturedWindowsBefore.map { $0.pid })
-    let rects = try inspector.sensitiveRects(for: pids, capturedWindows: capturedWindowsBefore)
-    guard capturedWindowsAfter() == capturedWindowsBefore else {
+    let pids = Set(before.map { $0.pid })
+    let rectsBefore = before.isEmpty
+        ? []
+        : normalizeMaskRects(try inspector.sensitiveRects(for: pids, capturedWindows: before))
+
+    let rawImage = try await capture()
+
+    guard accessibilityTrusted() else {
+        throw MaskingError.accessibilityUnavailable
+    }
+    guard let after = capturedWindowsAfter() else {
+        throw MaskingError.incompleteInspection("could not enumerate on-screen windows after capture")
+    }
+    guard after == before else {
         throw MaskingError.windowsChanged
     }
-    return try blackOutRects(in: image, screenRects: rects, displayFrame: displayFrame)
+    if before.isEmpty {
+        return (rawImage, 0)
+    }
+    let rectsAfter = normalizeMaskRects(try inspector.sensitiveRects(for: pids, capturedWindows: after))
+    guard rectsAfter == rectsBefore else {
+        throw MaskingError.windowsChanged
+    }
+    return try blackOutRects(in: rawImage, screenRects: rectsAfter, displayFrame: displayFrame)
 }
