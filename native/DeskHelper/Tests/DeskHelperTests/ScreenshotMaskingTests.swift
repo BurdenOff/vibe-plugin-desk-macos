@@ -405,22 +405,31 @@ final class ScreenshotMaskingTests: XCTestCase {
             ScreenLayer(windowID: 2, pid: coveringPid, bounds: coveringRect),
             ScreenLayer(windowID: 1, pid: approvedPid, bounds: approvedWindow.frame),
         ]
-        // Also verify same-frame approved windows separated by an unapproved
-        // window match strictly by windowID (so the lower window still gets occluded).
-        let upperApproved = CapturedWindowFrame(windowID: 10, pid: approvedPid, frame: approvedWindow.frame)
+        // Also verify same-frame vs partial-overlap approved windows separated
+        // by an unapproved window: foreground approved windows are NOT blacked
+        // out by background occlusion, while exposed covered regions of the
+        // lower approved window ARE blacked out.
+        let upperApproved = CapturedWindowFrame(
+            windowID: 10,
+            pid: approvedPid,
+            frame: CGRect(x: 20, y: 20, width: 200, height: 220)
+        )
         let lowerApproved = CapturedWindowFrame(windowID: 11, pid: approvedPid, frame: approvedWindow.frame)
         let sandwichedLayers = [
-            ScreenLayer(windowID: 10, pid: approvedPid, bounds: approvedWindow.frame),
+            ScreenLayer(windowID: 10, pid: approvedPid, bounds: upperApproved.frame),
             ScreenLayer(windowID: 2, pid: coveringPid, bounds: coveringRect),
-            ScreenLayer(windowID: 11, pid: approvedPid, bounds: approvedWindow.frame),
+            ScreenLayer(windowID: 11, pid: approvedPid, bounds: lowerApproved.frame),
         ]
+        // coveringRect is x=160..360, y=40..220; lowerApproved is x=20..320, y=20..240
+        // -> overlap is x=160..320, y=40..220. upperApproved covers x=20..220, y=20..240,
+        // so ONLY the exposed portion x=220..320, y=40..220 is occluded!
         XCTAssertEqual(
             occludedRectsForApprovedWindows(
                 captured: [upperApproved, lowerApproved],
                 layers: sandwichedLayers,
                 approvedPids: [approvedPid]
             ),
-            [CGRect(x: 160, y: 40, width: 160, height: 180)]
+            [CGRect(x: 220, y: 40, width: 100, height: 180)]
         )
         let occ = occludedRectsForApprovedWindows(
             captured: [approvedWindow],

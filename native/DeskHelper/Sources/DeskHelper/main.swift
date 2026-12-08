@@ -788,8 +788,14 @@ private struct LiveSensitiveFieldInspector: SensitiveFieldInspector {
                     throw MaskingError.incompleteInspection("malformed AXTitleUIElement for pid \(pid)")
                 }
                 let titleEl = titleElRaw as! AXUIElement
-                if let v = try strictAttribute(titleEl, kAXValueAttribute, pid: pid) as? String {
-                    labels.append(v)
+                if let rawVal = try strictAttribute(titleEl, kAXValueAttribute, pid: pid) {
+                    if let s = rawVal as? String {
+                        labels.append(s)
+                    } else if let attr = rawVal as? NSAttributedString {
+                        labels.append(attr.string)
+                    } else {
+                        throw MaskingError.incompleteInspection("unreadable AXTitleUIElement AXValue for pid \(pid)")
+                    }
                 }
                 labels.append(try strictString(titleEl, kAXTitleAttribute, pid: pid))
                 labels.append(try strictString(titleEl, kAXDescriptionAttribute, pid: pid))

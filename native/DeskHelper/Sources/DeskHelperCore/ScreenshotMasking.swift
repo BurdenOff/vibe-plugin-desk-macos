@@ -404,9 +404,48 @@ public func blackOutRects(
     return (out, masked)
 }
 
+/// Subtract `cut` from `rect`, returning 0 to 4 non-overlapping rectangles
+/// covering the remainder of `rect`.
+private func subtractRect(_ rect: CGRect, excluding cut: CGRect) -> [CGRect] {
+    let hit = rect.intersection(cut)
+    if hit.isNull || hit.width <= 0 || hit.height <= 0 {
+        return [rect]
+    }
+    var out: [CGRect] = []
+    if hit.minY > rect.minY {
+        out.append(CGRect(x: rect.minX, y: rect.minY, width: rect.width, height: hit.minY - rect.minY))
+    }
+    if hit.maxY < rect.maxY {
+        out.append(CGRect(x: rect.minX, y: hit.maxY, width: rect.width, height: rect.maxY - hit.maxY))
+    }
+    if hit.minX > rect.minX {
+        out.append(CGRect(x: rect.minX, y: hit.minY, width: hit.minX - rect.minX, height: hit.height))
+    }
+    if hit.maxX < rect.maxX {
+        out.append(CGRect(x: hit.maxX, y: hit.minY, width: rect.maxX - hit.maxX, height: hit.height))
+    }
+    return out
+}
+
+/// Subtract all rectangles in `cuts` from `rect`.
+private func subtractRects(_ rect: CGRect, excluding cuts: [CGRect]) -> [CGRect] {
+    var pieces = [rect]
+    for cut in cuts {
+        var next: [CGRect] = []
+        for piece in pieces {
+            next.append(contentsOf: subtractRect(piece, excluding: cut))
+        }
+        pieces = next
+        if pieces.isEmpty { break }
+    }
+    return pieces
+}
+
 /// Compute the regions of `captured` approved windows that are covered by any
 /// non-approved window above them in front-to-back `layers` order (matching
-/// each captured window strictly by `CGWindowID`).
+/// each captured window strictly by `CGWindowID`), excluding regions covered by
+/// an approved window sitting above the unapproved window so foreground
+/// approved windows are never blacked out by background occlusion.
 public func occludedRectsForApprovedWindows(
     captured: [CapturedWindowFrame],
     layers: [ScreenLayer],
@@ -414,8 +453,7 @@ public func occludedRectsForApprovedWindows(
 ) -> [CGRect] {
     var occluded: [CGRect] = []
     for win in captured {
-        // Every non-approved layer that appears before `win` in front-to-back
-        // order covers `win` where their bounds intersect.
+        var aboveApproved: [CGRect] = []
         var covering: [CGRect] = []
         var foundWin = false
         for layer in layers {
@@ -423,10 +461,12 @@ public func occludedRectsForApprovedWindows(
                 foundWin = true
                 break
             }
-            if !approvedPids.contains(layer.pid) {
+            if approvedPids.contains(layer.pid) {
+                aboveApproved.append(layer.bounds)
+            } else {
                 let hit = win.frame.intersection(layer.bounds)
                 if !hit.isNull && hit.width > 0 && hit.height > 0 {
-                    covering.append(hit)
+                    covering.append(contentsOf: subtractRects(hit, excluding: aboveApproved))
                 }
             }
         }
@@ -439,13 +479,11 @@ public func occludedRectsForApprovedWindows(
     return occluded
 }
 
-/// Capture and mask all sensitive fields across every captured approved window
-/// in a scoped macOS screenshot:
+/// Capture and mask sensitive fields across every captured approved window in a
+/// scoped macOS screenshot:
 ///   1. Enumerates windows, occlusion rects and AX sensitive fields BEFORE capture;
 ///   2. Captures `frame1`, re-inspects AX sensitive fields (`rectsMid`), waits
-///      `confirmDelayNanoseconds` (e.g. >2 display vsync frames on live macOS
-///      so any AX-ahead-of-compositor update flushes to WindowServer), and
-///      captures a confirming `frame2`;
+///      `confirmDelayNanoseconds`, and captures a confirming `frame2`;
 ///   3. Re-enumerates windows, occlusion rects and AX sensitive fields AFTER `frame2`;
 ///   4. Verifies `rectsBefore == rectsMid == rectsAfter` and compares `frame1`
 ///      and `frame2` pixel-for-pixel:
@@ -455,8 +493,9 @@ public func occludedRectsForApprovedWindows(
 ///      - If `maskUnstableWindowsOnFinalAttempt` is `true` (final attempt with
 ///        stable windows and AX rects), conservatively mask every changing window
 ///        in full rather than failing the entire display for an animating chart/video;
-///   5. Blacks out all verified sensitive fields, any occluded regions covered
-///      by non-approved windows, and any unmatched/unstable windows.
+///   5. Clips the output strictly to verified captured window frames and blacks
+///      out all detected sensitive fields, occluded regions covered by
+///      non-approved windows, and any unmatched/unstable windows.
 public func captureAndMaskScreenshot(
     displayFrame: CGRect,
     capturedWindowsBefore: [CapturedWindowFrame]?,
