@@ -6,19 +6,19 @@
 // snapshot left out because another app covered their centre (`shownInScope`).
 //
 // Masking therefore:
-//   1. Inspects the full Accessibility tree of every captured approved window
+//   1. Captures strictly the verified window set (`capturedWindowsBefore`) and
+//      inspects the full Accessibility tree of every captured approved window
 //      on the captured display (ignoring occlusion, never skipping covered
 //      elements) before and after capture;
 //   2. Matches every captured window by CGWindowID (or strict 1-to-1
-//      unambiguous frame match) to an inspected AX root, masking any unmatched
-//      or ambiguous captured window in full;
+//      unambiguous frame match) to an inspected AX root whose child subtree
+//      was actually readable, masking any unmatched or ambiguous window in full;
 //   3. Captures a confirming frame after the second AX walk and verifies
-//      pixel-exact equality between the two frames, so a field that scrolled
-//      or animated during capture and returned before the second AX walk
-//      cannot slip past endpoint geometry checks;
-//   4. Blacks out every sensitive field across the whole captured image,
-//      discarding the image whenever Accessibility is off, window enumeration
-//      fails, inspection is incomplete, or geometry/pixels are unstable.
+//      pixel-exact equality per captured window (and across pixels outside
+//      tracked windows), retrying on momentary shifts and conservatively
+//      masking any continuously changing window in full on the final attempt
+//      so neither scrolled/bounced sensitive fields nor uninspected pixels
+//      can ever escape unmasked.
 
 import CoreGraphics
 import Foundation
@@ -257,13 +257,77 @@ private func rgbaBytes(of image: CGImage) throws -> [UInt8] {
     return pixels
 }
 
-/// True iff `a` and `b` have identical dimensions and pixel-for-pixel RGBA
-/// content.
-public func imagesHaveIdenticalPixels(_ a: CGImage, _ b: CGImage) throws -> Bool {
-    guard a.width == b.width, a.height == b.height else { return false }
+/// Result of comparing two captured frames against the tracked windows.
+public struct PixelStabilityResult: Equatable {
+    /// Captured windows whose interior pixels differed between the two frames.
+    public let unstableWindowFrames: [CGRect]
+    /// True if any pixel outside all tracked windows differed between frames
+    /// (indicating an untracked surface drew into the image).
+    public let untrackedPixelsChanged: Bool
+
+    public init(unstableWindowFrames: [CGRect], untrackedPixelsChanged: Bool) {
+        self.unstableWindowFrames = unstableWindowFrames
+        self.untrackedPixelsChanged = untrackedPixelsChanged
+    }
+}
+
+/// Compare two captured frames pixel-by-pixel against the tracked windows.
+/// Identifies which tracked windows changed pixels AND whether any pixel
+/// outside all tracked windows changed (which always requires discarding).
+public func compareFramesAgainstWindows(
+    _ a: CGImage,
+    _ b: CGImage,
+    windows: [CapturedWindowFrame],
+    displayFrame: CGRect
+) throws -> PixelStabilityResult {
+    guard a.width == b.width, a.height == b.height else {
+        return PixelStabilityResult(unstableWindowFrames: windows.map { $0.frame }, untrackedPixelsChanged: true)
+    }
     let bytesA = try rgbaBytes(of: a)
     let bytesB = try rgbaBytes(of: b)
-    return bytesA == bytesB
+    if bytesA == bytesB {
+        return PixelStabilityResult(unstableWindowFrames: [], untrackedPixelsChanged: false)
+    }
+
+    let width = a.width
+    let height = a.height
+    let pixelRects: [(frame: CGRect, minX: Int, minY: Int, maxX: Int, maxY: Int)] = windows.compactMap { win in
+        guard let px = mapScreenRectToImagePixels(win.frame, displayFrame: displayFrame, imageWidth: width, imageHeight: height) else {
+            return nil
+        }
+        return (win.frame, Int(px.minX), Int(px.minY), Int(px.maxX), Int(px.maxY))
+    }
+    var unstableIndices = Set<Int>()
+    var untrackedChanged = false
+    let rowStride = width * 4
+
+    for y in 0..<height {
+        let rowBase = y * rowStride
+        for x in 0..<width {
+            let off = rowBase + x * 4
+            if bytesA[off] == bytesB[off]
+                && bytesA[off + 1] == bytesB[off + 1]
+                && bytesA[off + 2] == bytesB[off + 2]
+                && bytesA[off + 3] == bytesB[off + 3] {
+                continue
+            }
+            var coveredByTracked = false
+            for (idx, rect) in pixelRects.enumerated() {
+                if x >= rect.minX && x < rect.maxX && y >= rect.minY && y < rect.maxY {
+                    unstableIndices.insert(idx)
+                    coveredByTracked = true
+                }
+            }
+            if !coveredByTracked {
+                untrackedChanged = true
+            }
+        }
+    }
+
+    let unstable = pixelRects.indices
+        .filter { unstableIndices.contains($0) }
+        .map { pixelRects[$0].frame }
+    return PixelStabilityResult(unstableWindowFrames: unstable, untrackedPixelsChanged: untrackedChanged)
 }
 
 /// Paint every rectangle in `screenRects` solid opaque black onto a copy of
@@ -319,16 +383,21 @@ public func blackOutRects(
 ///   1. Enumerates windows and inspects AX sensitive fields BEFORE capture;
 ///   2. Captures `frame1`;
 ///   3. Re-enumerates windows and re-inspects AX sensitive fields AFTER `frame1`;
-///   4. Captures a confirming `frame2` and verifies pixel-exact equality with
-///      `frame1` so a field that scrolled/animated during `frame1` and returned
-///      before the second AX walk is caught and discarded;
-///   5. Blacks out all verified sensitive rectangles on `frame1`.
+///   4. Captures a confirming `frame2` and compares pixels against `frame1`:
+///      - If pixels outside tracked windows changed, always discard (`windowsChanged`);
+///      - If pixels inside a tracked window changed and `maskUnstableWindowsOnFinalAttempt`
+///        is `false`, throw `windowsChanged` so the caller retries;
+///      - If `maskUnstableWindowsOnFinalAttempt` is `true` (final attempt with
+///        stable windows and AX rects), conservatively mask every changing window
+///        in full rather than failing the entire display for an animating chart/video;
+///   5. Blacks out all verified sensitive (and any unstable/unmatched) rectangles.
 public func captureAndMaskScreenshot(
     displayFrame: CGRect,
     capturedWindowsBefore: [CapturedWindowFrame]?,
     capturedWindowsAfter: () -> [CapturedWindowFrame]?,
     accessibilityTrusted: () -> Bool,
     inspector: SensitiveFieldInspector,
+    maskUnstableWindowsOnFinalAttempt: Bool = false,
     capture: () async throws -> CGImage
 ) async throws -> (image: CGImage, maskedCount: Int) {
     guard accessibilityTrusted() else {
@@ -366,16 +435,27 @@ public func captureAndMaskScreenshot(
         throw MaskingError.windowsChanged
     }
 
-    // Confirming capture after the second AX walk: if pixels changed (e.g. a
-    // sensitive field scrolled during `frame1` and bounced back before the
-    // second AX walk), discard the frame rather than certifying stale masks.
+    // Confirming capture after the second AX walk.
     let frame2 = try await capture()
-    guard try imagesHaveIdenticalPixels(frame1, frame2) else {
+    let stability = try compareFramesAgainstWindows(frame1, frame2, windows: before, displayFrame: displayFrame)
+    if stability.untrackedPixelsChanged {
         throw MaskingError.windowsChanged
+    }
+
+    var finalMasks = rectsAfter
+    if !stability.unstableWindowFrames.isEmpty {
+        if maskUnstableWindowsOnFinalAttempt {
+            // Conservatively mask every window whose pixels kept changing in
+            // full so animating non-sensitive windows do not discard the whole
+            // display, while bounced/scrolled sensitive fields can never leak.
+            finalMasks = normalizeMaskRects(finalMasks + stability.unstableWindowFrames, displayFrame: displayFrame)
+        } else {
+            throw MaskingError.windowsChanged
+        }
     }
 
     if before.isEmpty {
         return (frame1, 0)
     }
-    return try blackOutRects(in: frame1, screenRects: rectsAfter, displayFrame: displayFrame)
+    return try blackOutRects(in: frame1, screenRects: finalMasks, displayFrame: displayFrame)
 }

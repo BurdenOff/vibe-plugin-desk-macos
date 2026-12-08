@@ -639,10 +639,7 @@ private struct LiveSensitiveFieldInspector: SensitiveFieldInspector {
                    (winID == nil || !pidCapturedIDs.contains(winID!)) {
                     continue
                 }
-                if let winFrame, winFrame.width > 0, winFrame.height > 0 {
-                    inspectedWindows.append(InspectedAxWindow(windowID: winID, frame: winFrame))
-                }
-                try walk(
+                let walkedSubtree = try walk(
                     window,
                     depth: 0,
                     pid: pid,
@@ -651,6 +648,12 @@ private struct LiveSensitiveFieldInspector: SensitiveFieldInspector {
                     count: &count,
                     rects: &rects
                 )
+                // Only count the window root as inspected when its child
+                // subtree was actually exposed; otherwise unmatchedCapturedFrames
+                // masks the entire window in full.
+                if walkedSubtree, let winFrame, winFrame.width > 0, winFrame.height > 0 {
+                    inspectedWindows.append(InspectedAxWindow(windowID: winID, frame: winFrame))
+                }
             }
             // Any captured window of this pid that could not be unambiguously
             // matched to an inspected AX root is masked in full.
@@ -659,6 +662,7 @@ private struct LiveSensitiveFieldInspector: SensitiveFieldInspector {
         return rects
     }
 
+    @discardableResult
     private func walk(
         _ element: AXUIElement,
         depth: Int,
@@ -667,10 +671,10 @@ private struct LiveSensitiveFieldInspector: SensitiveFieldInspector {
         visited: inout Set<AxRef>,
         count: inout Int,
         rects: inout [CGRect]
-    ) throws {
+    ) throws -> Bool {
         try checkBudget()
         let key = AxRef(element: element)
-        if visited.contains(key) { return }
+        if visited.contains(key) { return true }
         visited.insert(key)
         count += 1
         if count > LiveSensitiveFieldInspector.maxNodesPerApp {
@@ -711,29 +715,33 @@ private struct LiveSensitiveFieldInspector: SensitiveFieldInspector {
                 )
             }
         }
-        if let rawKids = try strictAttribute(element, kAXChildrenAttribute, pid: pid) {
-            guard let kids = rawKids as? [AXUIElement] else {
-                throw MaskingError.incompleteInspection("malformed AXChildren for pid \(pid)")
+        guard let rawKids = try strictAttribute(element, kAXChildrenAttribute, pid: pid) else {
+            // A window root with an unavailable AXChildren attribute cannot be
+            // certified as inspected; return false so it is masked in full.
+            return depth > 0
+        }
+        guard let kids = rawKids as? [AXUIElement] else {
+            throw MaskingError.incompleteInspection("malformed AXChildren for pid \(pid)")
+        }
+        if !kids.isEmpty {
+            if depth >= LiveSensitiveFieldInspector.maxDepth {
+                throw MaskingError.incompleteInspection(
+                    "Accessibility tree for pid \(pid) exceeded masking depth limit"
+                )
             }
-            if !kids.isEmpty {
-                if depth >= LiveSensitiveFieldInspector.maxDepth {
-                    throw MaskingError.incompleteInspection(
-                        "Accessibility tree for pid \(pid) exceeded masking depth limit"
-                    )
-                }
-                for child in kids {
-                    try walk(
-                        child,
-                        depth: depth + 1,
-                        pid: pid,
-                        windowFrame: windowFrame,
-                        visited: &visited,
-                        count: &count,
-                        rects: &rects
-                    )
-                }
+            for child in kids {
+                try walk(
+                    child,
+                    depth: depth + 1,
+                    pid: pid,
+                    windowFrame: windowFrame,
+                    visited: &visited,
+                    count: &count,
+                    rects: &rects
+                )
             }
         }
+        return true
     }
 }
 
@@ -777,8 +785,37 @@ func screenshot() throws -> [String: Any] {
                         app.processID != ownPid && (scope.contains(app.applicationName.lowercased()) || scope.contains(app.bundleIdentifier.lowercased()))
                     }
                     let approvedPids = Set(approved.map { $0.processID })
-                    let before = capturedWindowFrames(for: approvedPids, on: display.frame)
-                    let filter = SCContentFilter(display: display, including: approved, exceptingWindows: [])
+                    // Restrict ScreenCaptureKit to the EXACT windows included
+                    // in masking: cross-check SCShareableContent windows with
+                    // Core Graphics and exclude any approved window outside the
+                    // verified masking set via `exceptingWindows`.
+                    let allApprovedSCWindows = content.windows.filter { win in
+                        guard let owner = win.owningApplication else { return false }
+                        return approvedPids.contains(owner.processID)
+                    }
+                    let cgBefore = capturedWindowFrames(for: approvedPids, on: display.frame)
+                    let verifiedBefore: [CapturedWindowFrame]?
+                    let excludedSCWindows: [SCWindow]
+                    if let cgBefore {
+                        let cgById = Dictionary(uniqueKeysWithValues: cgBefore.map { ($0.windowID, $0) })
+                        var included: [CapturedWindowFrame] = []
+                        var excluded: [SCWindow] = []
+                        for scWin in allApprovedSCWindows {
+                            if let cgWin = cgById[scWin.windowID],
+                               windowFramesMatch(cgWin.frame, scWin.frame) {
+                                included.append(cgWin)
+                            } else {
+                                excluded.append(scWin)
+                            }
+                        }
+                        included.sort { $0.windowID < $1.windowID }
+                        verifiedBefore = included
+                        excludedSCWindows = excluded
+                    } else {
+                        verifiedBefore = nil
+                        excludedSCWindows = allApprovedSCWindows
+                    }
+                    let filter = SCContentFilter(display: display, including: approved, exceptingWindows: excludedSCWindows)
                     let config = SCStreamConfiguration()
                     config.backgroundColor = CGColor.black
                     config.width = display.width
@@ -786,17 +823,47 @@ func screenshot() throws -> [String: Any] {
                     // Keep cursor out of scoped confirming captures so pointer
                     // movement does not perturb pixel-stability verification.
                     config.showsCursor = false
+                    let includedIDs = Set((verifiedBefore ?? []).map { $0.windowID })
                     do {
                         let (maskedImage, maskedCount) = try await captureAndMaskScreenshot(
                             displayFrame: display.frame,
-                            capturedWindowsBefore: before,
-                            capturedWindowsAfter: { capturedWindowFrames(for: approvedPids, on: display.frame) },
+                            capturedWindowsBefore: verifiedBefore,
+                            capturedWindowsAfter: {
+                                guard let cgAfter = capturedWindowFrames(for: approvedPids, on: display.frame) else {
+                                    return nil
+                                }
+                                // Keep only windows that were not excluded from
+                                // the filter; any newly appearing window that
+                                // wasn't in `excludedSCWindows` stays in
+                                // `cgAfter` and trips `after != before`.
+                                let excludedIDs = Set(excludedSCWindows.map { $0.windowID })
+                                return cgAfter.filter { !excludedIDs.contains($0.windowID) }
+                            },
                             accessibilityTrusted: { AXIsProcessTrusted() },
                             inspector: inspector,
+                            maskUnstableWindowsOnFinalAttempt: attempt >= 2,
                             capture: {
                                 try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
                             }
                         )
+                        // Also confirm ScreenCaptureKit's own window inventory
+                        // did not acquire an extra uninspected approved window
+                        // on this display during capture.
+                        let contentAfter = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+                        let excludedIDs = Set(excludedSCWindows.map { $0.windowID })
+                        let scAfterIDs = Set(
+                            contentAfter.windows
+                                .filter { win in
+                                    guard let owner = win.owningApplication else { return false }
+                                    return approvedPids.contains(owner.processID)
+                                        && !excludedIDs.contains(win.windowID)
+                                        && win.frame.intersects(display.frame)
+                                }
+                                .map { $0.windowID }
+                        )
+                        if !scAfterIDs.isSubset(of: includedIDs) {
+                            throw MaskingError.windowsChanged
+                        }
                         let rep = NSBitmapImageRep(cgImage: maskedImage)
                         guard let png = rep.representation(using: .png, properties: [:]) else {
                             throw HelperError(code: "HELPER_FAILED", message: "could not encode the screenshot")

@@ -300,7 +300,9 @@ final class ScreenshotMaskingTests: XCTestCase {
 
         // Sensitive field bounced back to its starting position before the
         // second AX walk: endpoint rects match, but confirming capture pixels
-        // differ -> frame is discarded.
+        // differ inside the window -> retried (throws windowsChanged) when
+        // fallback is off, and masked in full on the final attempt while
+        // preserving other stable approved windows.
         var captures = 0
         do {
             _ = try await captureAndMaskScreenshot(
@@ -312,6 +314,7 @@ final class ScreenshotMaskingTests: XCTestCase {
                     .success([CGRect(x: 20, y: 20, width: 60, height: 20)]),
                     .success([CGRect(x: 20, y: 20, width: 60, height: 20)]),
                 ]),
+                maskUnstableWindowsOnFinalAttempt: false,
                 capture: {
                     captures += 1
                     return captures == 1 ? imgA : imgB
@@ -321,5 +324,35 @@ final class ScreenshotMaskingTests: XCTestCase {
         } catch let err as MaskingError {
             XCTAssertEqual(err, .windowsChanged)
         }
+
+        // Final-attempt conservative fallback: pixels changed ONLY inside an
+        // animating window `winBefore` while `stableWin` stayed identical ->
+        // `winBefore` is masked in full while `stableWin` remains visible.
+        let stableWin = CapturedWindowFrame(windowID: 8, pid: 100, frame: CGRect(x: 120, y: 10, width: 70, height: 80))
+        let stableFrame = try makeSolidImage(width: 200, height: 100, r: 0, g: 1, b: 0)
+        // Paint only winBefore's interior differently in frame2.
+        let (changedFrame, _) = try blackOutRects(
+            in: stableFrame,
+            screenRects: [CGRect(x: 25, y: 25, width: 20, height: 20)],
+            displayFrame: displayFrame
+        )
+        var fallbackCaptures = 0
+        let (fallbackMasked, fallbackCount) = try await captureAndMaskScreenshot(
+            displayFrame: displayFrame,
+            capturedWindowsBefore: [winBefore, stableWin],
+            capturedWindowsAfter: { [winBefore, stableWin] },
+            accessibilityTrusted: { true },
+            inspector: SequenceInspector([.success([]), .success([])]),
+            maskUnstableWindowsOnFinalAttempt: true,
+            capture: {
+                fallbackCaptures += 1
+                return fallbackCaptures == 1 ? stableFrame : changedFrame
+            }
+        )
+        XCTAssertEqual(fallbackCount, 1)
+        // Changing window `winBefore` (10..110, 10..90) is masked solid black.
+        XCTAssertEqual(pixelRGB(in: fallbackMasked, x: 50, y: 50).1, 0)
+        // Stable window `stableWin` (120..190, 10..90) stays intact (green).
+        XCTAssertGreaterThan(pixelRGB(in: fallbackMasked, x: 150, y: 50).1, 200)
     }
 }
