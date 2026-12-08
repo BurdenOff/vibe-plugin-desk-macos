@@ -87,6 +87,8 @@ final class ScreenshotMaskingTests: XCTestCase {
         XCTAssertTrue(isSensitiveField(role: "AXTextField", subrole: nil, labels: ["API Key"]))
         XCTAssertTrue(isSensitiveField(role: "AXTextArea", subrole: nil, labels: [nil, "One-time passcode"]))
         XCTAssertTrue(isSensitiveField(role: "AXComboBox", subrole: nil, labels: ["Secret token"]))
+        XCTAssertTrue(isSensitiveField(role: "AXIncrementor", subrole: nil, labels: ["PIN"]))
+        XCTAssertFalse(isSensitiveField(role: "AXIncrementor", subrole: nil, labels: ["Quantity"]))
         XCTAssertFalse(isSensitiveField(role: "AXTextField", subrole: nil, labels: ["First Name", "Address"]))
         XCTAssertFalse(isSensitiveField(role: "AXStaticText", subrole: nil, labels: ["Password"]))
         XCTAssertFalse(isSensitiveField(role: "AXWebArea", subrole: nil, labels: ["Reset password"]))
@@ -184,7 +186,7 @@ final class ScreenshotMaskingTests: XCTestCase {
         XCTAssertGreaterThan(safe.2, 200)
     }
 
-    func testUnmatchedAndAmbiguousCapturedWindowsAreMaskedInFull() {
+    func testUnmatchedAndMissingWindowIDCapturedWindowsAreMaskedInFull() {
         let sameFrame = CGRect(x: 10, y: 10, width: 200, height: 150)
         let win1 = CapturedWindowFrame(windowID: 1, pid: 100, frame: sameFrame)
         let win2 = CapturedWindowFrame(windowID: 2, pid: 100, frame: sameFrame)
@@ -196,7 +198,16 @@ final class ScreenshotMaskingTests: XCTestCase {
             ),
             [win2.frame]
         )
-        // Without windowID: overlapping same-frame windows are ambiguous, so BOTH are masked in full.
+        // Without windowID: even a single same-frame AX root is NOT trusted (could be a
+        // background/minimized window while the actual captured window failed AX inspection),
+        // so the captured window is masked in full.
+        XCTAssertEqual(
+            unmatchedCapturedFrames(
+                captured: [win1],
+                inspected: [InspectedAxWindow(windowID: nil, frame: sameFrame)]
+            ),
+            [win1.frame]
+        )
         XCTAssertEqual(
             unmatchedCapturedFrames(
                 captured: [win1, win2],

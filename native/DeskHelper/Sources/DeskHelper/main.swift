@@ -662,6 +662,44 @@ private struct LiveSensitiveFieldInspector: SensitiveFieldInspector {
         return rects
     }
 
+    /// Atomic leaf Accessibility roles that do not enclose child input
+    /// controls. Any other role (including window roots, `AXWebArea`,
+    /// `AXGroup`, `AXScrollArea`, or unknown roles) whose `AXChildren`
+    /// attribute cannot be read causes the enclosing window to fail closed and
+    /// be masked in full.
+    private static let atomicLeafRoles: Set<String> = [
+        "AXStaticText",
+        "AXTextField",
+        "AXSecureTextField",
+        "AXTextArea",
+        "AXSearchField",
+        "AXComboBox",
+        "AXCheckBox",
+        "AXRadioButton",
+        "AXButton",
+        "AXPopUpButton",
+        "AXMenuButton",
+        "AXImage",
+        "AXSlider",
+        "AXIncrementor",
+        "AXProgressIndicator",
+        "AXBusyIndicator",
+        "AXRelevanceIndicator",
+        "AXLevelIndicator",
+        "AXValueIndicator",
+        "AXSplitter",
+        "AXColorWell",
+        "AXMenuItem",
+        "AXLink",
+        "AXHeading",
+        "AXRulerMarker",
+        "AXGrowArea",
+        "AXMatte",
+        "AXSortButton",
+        "AXDisclosureTriangle",
+        "AXMenuBarItem",
+    ]
+
     @discardableResult
     private func walk(
         _ element: AXUIElement,
@@ -716,13 +754,18 @@ private struct LiveSensitiveFieldInspector: SensitiveFieldInspector {
             }
         }
         guard let rawKids = try strictAttribute(element, kAXChildrenAttribute, pid: pid) else {
-            // A window root with an unavailable AXChildren attribute cannot be
-            // certified as inspected; return false so it is masked in full.
-            return depth > 0
+            // Only known atomic leaf controls (at depth > 0) may omit
+            // AXChildren. A window root or any container role whose children
+            // are unavailable fails closed so the window is masked in full.
+            guard depth > 0, let role, LiveSensitiveFieldInspector.atomicLeafRoles.contains(role) else {
+                return false
+            }
+            return true
         }
         guard let kids = rawKids as? [AXUIElement] else {
             throw MaskingError.incompleteInspection("malformed AXChildren for pid \(pid)")
         }
+        var allComplete = true
         if !kids.isEmpty {
             if depth >= LiveSensitiveFieldInspector.maxDepth {
                 throw MaskingError.incompleteInspection(
@@ -730,7 +773,7 @@ private struct LiveSensitiveFieldInspector: SensitiveFieldInspector {
                 )
             }
             for child in kids {
-                try walk(
+                let childComplete = try walk(
                     child,
                     depth: depth + 1,
                     pid: pid,
@@ -739,10 +782,39 @@ private struct LiveSensitiveFieldInspector: SensitiveFieldInspector {
                     count: &count,
                     rects: &rects
                 )
+                if !childComplete {
+                    allComplete = false
+                }
             }
         }
-        return true
+        return allComplete
     }
+}
+
+/// Produce a solid black CGImage of the given pixel size for empty scoped
+/// captures without asking ScreenCaptureKit to include any windows.
+private func makeBlackCGImage(width: Int, height: Int) throws -> CGImage {
+    let w = max(1, width)
+    let h = max(1, height)
+    let colorSpace = CGColorSpaceCreateDeviceRGB()
+    let bitmapInfo = CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.premultipliedLast.rawValue
+    guard let ctx = CGContext(
+        data: nil,
+        width: w,
+        height: h,
+        bitsPerComponent: 8,
+        bytesPerRow: w * 4,
+        space: colorSpace,
+        bitmapInfo: bitmapInfo
+    ) else {
+        throw MaskingError.renderFailed("could not allocate black canvas")
+    }
+    ctx.setFillColor(CGColor.black)
+    ctx.fill(CGRect(x: 0, y: 0, width: w, height: h))
+    guard let image = ctx.makeImage() else {
+        throw MaskingError.renderFailed("could not create black canvas image")
+    }
+    return image
 }
 
 func screenshot() throws -> [String: Any] {
@@ -785,37 +857,36 @@ func screenshot() throws -> [String: Any] {
                         app.processID != ownPid && (scope.contains(app.applicationName.lowercased()) || scope.contains(app.bundleIdentifier.lowercased()))
                     }
                     let approvedPids = Set(approved.map { $0.processID })
-                    // Restrict ScreenCaptureKit to the EXACT windows included
-                    // in masking: cross-check SCShareableContent windows with
-                    // Core Graphics and exclude any approved window outside the
-                    // verified masking set via `exceptingWindows`.
+                    // Restrict ScreenCaptureKit strictly to the exact verified
+                    // SCWindow list (`SCContentFilter(display:including:)`), so
+                    // no transient or uninspected window of an approved app can
+                    // ever enter either capture.
                     let allApprovedSCWindows = content.windows.filter { win in
                         guard let owner = win.owningApplication else { return false }
                         return approvedPids.contains(owner.processID)
                     }
                     let cgBefore = capturedWindowFrames(for: approvedPids, on: display.frame)
                     let verifiedBefore: [CapturedWindowFrame]?
-                    let excludedSCWindows: [SCWindow]
+                    var includedSCWindows: [SCWindow] = []
                     if let cgBefore {
                         let cgById = Dictionary(uniqueKeysWithValues: cgBefore.map { ($0.windowID, $0) })
                         var included: [CapturedWindowFrame] = []
-                        var excluded: [SCWindow] = []
                         for scWin in allApprovedSCWindows {
                             if let cgWin = cgById[scWin.windowID],
                                windowFramesMatch(cgWin.frame, scWin.frame) {
                                 included.append(cgWin)
-                            } else {
-                                excluded.append(scWin)
+                                includedSCWindows.append(scWin)
                             }
                         }
                         included.sort { $0.windowID < $1.windowID }
                         verifiedBefore = included
-                        excludedSCWindows = excluded
                     } else {
                         verifiedBefore = nil
-                        excludedSCWindows = allApprovedSCWindows
                     }
-                    let filter = SCContentFilter(display: display, including: approved, exceptingWindows: excludedSCWindows)
+                    let includedIDs = Set(includedSCWindows.map { $0.windowID })
+                    let filter = includedSCWindows.isEmpty
+                        ? nil
+                        : SCContentFilter(display: display, including: includedSCWindows)
                     let config = SCStreamConfiguration()
                     config.backgroundColor = CGColor.black
                     config.width = display.width
@@ -823,7 +894,6 @@ func screenshot() throws -> [String: Any] {
                     // Keep cursor out of scoped confirming captures so pointer
                     // movement does not perturb pixel-stability verification.
                     config.showsCursor = false
-                    let includedIDs = Set((verifiedBefore ?? []).map { $0.windowID })
                     do {
                         let (maskedImage, maskedCount) = try await captureAndMaskScreenshot(
                             displayFrame: display.frame,
@@ -832,38 +902,21 @@ func screenshot() throws -> [String: Any] {
                                 guard let cgAfter = capturedWindowFrames(for: approvedPids, on: display.frame) else {
                                     return nil
                                 }
-                                // Keep only windows that were not excluded from
-                                // the filter; any newly appearing window that
-                                // wasn't in `excludedSCWindows` stays in
-                                // `cgAfter` and trips `after != before`.
-                                let excludedIDs = Set(excludedSCWindows.map { $0.windowID })
-                                return cgAfter.filter { !excludedIDs.contains($0.windowID) }
+                                // Keep only windows that were in the verified
+                                // window-inclusion filter; any removed or moved
+                                // included window trips `after != before`.
+                                return cgAfter.filter { includedIDs.contains($0.windowID) }
                             },
                             accessibilityTrusted: { AXIsProcessTrusted() },
                             inspector: inspector,
                             maskUnstableWindowsOnFinalAttempt: attempt >= 2,
                             capture: {
-                                try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
+                                if let filter {
+                                    return try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
+                                }
+                                return try makeBlackCGImage(width: display.width, height: display.height)
                             }
                         )
-                        // Also confirm ScreenCaptureKit's own window inventory
-                        // did not acquire an extra uninspected approved window
-                        // on this display during capture.
-                        let contentAfter = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
-                        let excludedIDs = Set(excludedSCWindows.map { $0.windowID })
-                        let scAfterIDs = Set(
-                            contentAfter.windows
-                                .filter { win in
-                                    guard let owner = win.owningApplication else { return false }
-                                    return approvedPids.contains(owner.processID)
-                                        && !excludedIDs.contains(win.windowID)
-                                        && win.frame.intersects(display.frame)
-                                }
-                                .map { $0.windowID }
-                        )
-                        if !scAfterIDs.isSubset(of: includedIDs) {
-                            throw MaskingError.windowsChanged
-                        }
                         let rep = NSBitmapImageRep(cgImage: maskedImage)
                         guard let png = rep.representation(using: .png, properties: [:]) else {
                             throw HelperError(code: "HELPER_FAILED", message: "could not encode the screenshot")

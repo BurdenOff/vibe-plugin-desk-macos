@@ -84,6 +84,7 @@ public let sensitiveTextInputRoles: Set<String> = [
     "AXTextArea",
     "AXComboBox",
     "AXSearchField",
+    "AXIncrementor",
 ]
 
 /// Matches fields labelled as holding passwords, tokens, keys, codes or card
@@ -120,50 +121,22 @@ public func windowFramesMatch(_ a: CGRect, _ b: CGRect, tolerance: CGFloat = 2.0
         && abs(a.size.height - b.size.height) <= tolerance
 }
 
-/// Captured windows that cannot be uniquely matched to an inspected AX window
-/// root (preferring exact `CGWindowID` matching, and requiring an unambiguous
-/// 1-to-1 frame match only when `windowID` is unavailable) and therefore must
-/// be masked in full so no uninspected or overlapping window can expose pixels.
+/// Captured windows that cannot be tied to an inspected AX window root by
+/// exact `CGWindowID` and therefore must be masked in full so no uninspected,
+/// background, or overlapping window can expose pixels.
 public func unmatchedCapturedFrames(
     captured: [CapturedWindowFrame],
     inspected: [InspectedAxWindow]
 ) -> [CGRect] {
-    var matchedCaptured = Set<Int>()
-    var usedInspected = Set<Int>()
-
-    // Pass 1: exact CGWindowID match (unambiguous by construction).
-    for (ci, win) in captured.enumerated() {
-        if let ai = inspected.indices.first(where: { !usedInspected.contains($0) && inspected[$0].windowID == win.windowID }) {
-            matchedCaptured.insert(ci)
-            usedInspected.insert(ai)
+    var inspectedIDs = Set<CGWindowID>()
+    for root in inspected {
+        if let id = root.windowID {
+            inspectedIDs.insert(id)
         }
     }
-
-    // Pass 2: for inspected AX windows without a CGWindowID, accept only a
-    // strict 1-to-1 unambiguous frame match; any overlap or ambiguity leaves
-    // the captured window(s) unmatched so they are masked in full.
-    let remainingCaptured = captured.indices.filter { !matchedCaptured.contains($0) }
-    let remainingInspected = inspected.indices.filter { !usedInspected.contains($0) && inspected[$0].windowID == nil }
-    var axCandidatesByCaptured: [Int: [Int]] = [:]
-    var capturedCandidatesByAx: [Int: [Int]] = [:]
-    for ci in remainingCaptured {
-        for ai in remainingInspected where windowFramesMatch(captured[ci].frame, inspected[ai].frame) {
-            axCandidatesByCaptured[ci, default: []].append(ai)
-            capturedCandidatesByAx[ai, default: []].append(ci)
-        }
-    }
-    for ci in remainingCaptured {
-        if let axs = axCandidatesByCaptured[ci], axs.count == 1,
-           let ai = axs.first,
-           capturedCandidatesByAx[ai]?.count == 1 {
-            matchedCaptured.insert(ci)
-            usedInspected.insert(ai)
-        }
-    }
-
-    return captured.indices
-        .filter { !matchedCaptured.contains($0) }
-        .map { captured[$0].frame }
+    return captured
+        .filter { !inspectedIDs.contains($0.windowID) }
+        .map { $0.frame }
 }
 
 /// Canonical deterministic ordering of rectangles intersecting `displayFrame`
