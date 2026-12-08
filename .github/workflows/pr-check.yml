@@ -75,6 +75,9 @@ jobs:
       - name: Release verify command
         run: ./node_modules/.bin/boff sanity --force
 
+      - name: Swift helper tests
+        run: cd native/DeskHelper && swift test
+
       - name: Release build command
         run: bash scripts/release-build.sh
 

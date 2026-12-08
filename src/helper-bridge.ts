@@ -428,6 +428,15 @@ export function createHelperBridge(
           "the helper sent no screenshot",
         );
       }
+      if (options?.appScope && result["fullWindowMasking"] !== true) {
+        // BOFF-18783: a scoped screenshot captures approved windows whole, so
+        // discard it unless the helper confirmed full-window sensitive-field
+        // masking across all captured windows.
+        throw new MacNativeError(
+          "HELPER_FAILED",
+          "scoped screenshot lacks verified full-window sensitive-field masking",
+        );
+      }
       return new Uint8Array(Buffer.from(result["pngBase64"], "base64"));
     },
     async snapshot(options): Promise<MacSnapshot> {

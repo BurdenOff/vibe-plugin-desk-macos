@@ -34,6 +34,7 @@
 import AppKit
 import ApplicationServices
 import Carbon.HIToolbox
+import DeskHelperCore
 import Foundation
 import ScreenCaptureKit
 
@@ -499,45 +500,590 @@ func scroll(_ target: [String: Any]?, dx: Int32, dy: Int32) throws {
 
 // MARK: - Screenshot
 
+private struct AxRef: Hashable {
+    let element: AXUIElement
+    func hash(into hasher: inout Hasher) { hasher.combine(CFHash(element)) }
+    static func == (lhs: AxRef, rhs: AxRef) -> Bool { CFEqual(lhs.element, rhs.element) }
+}
+
+/// HIServices function mapping an AXWindow element to its exact CGWindowID.
+@_silgen_name("_AXUIElementGetWindow")
+private func _AXUIElementGetWindow(_ element: AXUIElement, _ outWindow: UnsafeMutablePointer<CGWindowID>) -> AXError
+
+private func axWindowID(_ element: AXUIElement) -> CGWindowID? {
+    var winID: CGWindowID = 0
+    return _AXUIElementGetWindow(element, &winID) == .success && winID != 0 ? winID : nil
+}
+
+/// On-screen windows belonging to `pids` that intersect `displayFrame`, sorted
+/// deterministically by window id for before/after geometry checks (BOFF-18783).
+/// Returns `nil` if window enumeration fails (never masquerading as empty).
+func screenLayers(on displayFrame: CGRect) -> [ScreenLayer]? {
+    guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+        return nil
+    }
+    var layers: [ScreenLayer] = []
+    for info in list {
+        guard let pid = (info[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value,
+              pid != helperPid,
+              let winId = (info[kCGWindowNumber as String] as? NSNumber)?.uint32Value else { continue }
+        if let alpha = (info[kCGWindowAlpha as String] as? NSNumber)?.doubleValue, alpha <= 0 { continue }
+        guard let raw = info[kCGWindowBounds as String] as? NSDictionary,
+              let bounds = CGRect(dictionaryRepresentation: raw),
+              bounds.width > 0, bounds.height > 0,
+              bounds.intersects(displayFrame) else { continue }
+        layers.append(ScreenLayer(windowID: winId, pid: pid, bounds: bounds))
+    }
+    return layers
+}
+
+func capturedWindowFrames(for pids: Set<pid_t>, on displayFrame: CGRect) -> [CapturedWindowFrame]? {
+    if pids.isEmpty { return [] }
+    guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+        return nil
+    }
+    var frames: [CapturedWindowFrame] = []
+    for info in list {
+        guard let pid = (info[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value,
+              pid != helperPid, pids.contains(pid),
+              let winId = (info[kCGWindowNumber as String] as? NSNumber)?.uint32Value else { continue }
+        if let alpha = (info[kCGWindowAlpha as String] as? NSNumber)?.doubleValue, alpha <= 0 { continue }
+        guard let raw = info[kCGWindowBounds as String] as? NSDictionary,
+              let bounds = CGRect(dictionaryRepresentation: raw),
+              bounds.width > 0, bounds.height > 0,
+              bounds.intersects(displayFrame) else { continue }
+        frames.append(CapturedWindowFrame(windowID: winId, pid: pid, frame: bounds))
+    }
+    frames.sort { $0.windowID < $1.windowID }
+    return frames
+}
+
+/// Walks the FULL Accessibility tree of every captured approved application
+/// on `displayFrame` (never skipping elements covered by another app's window)
+/// so sensitive fields across the entire captured window are masked (BOFF-18783).
+/// Fails closed on AX errors (including `.notImplemented`), malformed
+/// attributes, cancellation, or deadline expiry, and masks in full any captured
+/// window that cannot be unambiguously matched to an inspected AX window root.
+private struct LiveSensitiveFieldInspector: SensitiveFieldInspector {
+    private static let maxNodesPerApp = 20_000
+    private static let maxDepth = 48
+
+    let requestId: Int
+    let deadline: Date
+
+    private func checkBudget() throws {
+        if isCancelled(requestId) {
+            throw MaskingError.cancelled
+        }
+        if Date() > deadline {
+            throw MaskingError.incompleteInspection("Accessibility masking inspection timed out")
+        }
+    }
+
+    private enum VisitState {
+        case inProgress
+        case complete
+        case incomplete
+    }
+
+    /// Strict AX attribute reader: checks cancellation and deadline, applies
+    /// the remaining messaging timeout to the queried element, returns nil only
+    /// when the attribute is legitimately absent (`.attributeUnsupported` or
+    /// `.noValue`), and throws `incompleteInspection` on any error including
+    /// `.notImplemented`.
+    private func strictAttribute(_ element: AXUIElement, _ name: String, pid: pid_t) throws -> AnyObject? {
+        try checkBudget()
+        let remaining = max(0.05, deadline.timeIntervalSinceNow)
+        AXUIElementSetMessagingTimeout(element, Float(min(1.0, remaining)))
+        var value: AnyObject?
+        let err = AXUIElementCopyAttributeValue(element, name as CFString, &value)
+        switch err {
+        case .success:
+            return value
+        case .attributeUnsupported, .noValue:
+            return nil
+        default:
+            throw MaskingError.incompleteInspection(
+                "Accessibility read of \(name) failed for pid \(pid) (AXError \(err.rawValue))"
+            )
+        }
+    }
+
+    private func strictString(_ element: AXUIElement, _ name: String, pid: pid_t) throws -> String? {
+        guard let value = try strictAttribute(element, name, pid: pid) else { return nil }
+        guard let str = value as? String else {
+            throw MaskingError.incompleteInspection("malformed string for \(name) in pid \(pid)")
+        }
+        return str
+    }
+
+    private func strictFrame(_ element: AXUIElement, pid: pid_t) throws -> CGRect? {
+        guard let posVal = try strictAttribute(element, kAXPositionAttribute, pid: pid),
+              let sizeVal = try strictAttribute(element, kAXSizeAttribute, pid: pid) else {
+            return nil
+        }
+        guard CFGetTypeID(posVal) == AXValueGetTypeID(),
+              CFGetTypeID(sizeVal) == AXValueGetTypeID() else {
+            throw MaskingError.incompleteInspection("malformed AX frame type in pid \(pid)")
+        }
+        var position = CGPoint.zero
+        var size = CGSize.zero
+        guard AXValueGetValue(posVal as! AXValue, .cgPoint, &position),
+              AXValueGetValue(sizeVal as! AXValue, .cgSize, &size),
+              position.x.isFinite, position.y.isFinite,
+              size.width.isFinite, size.height.isFinite else {
+            throw MaskingError.incompleteInspection("malformed AX frame in pid \(pid)")
+        }
+        return CGRect(origin: position, size: size)
+    }
+
+    func sensitiveRects(
+        for pids: Set<pid_t>,
+        capturedWindows: [CapturedWindowFrame],
+        displayFrame: CGRect
+    ) throws -> [CGRect] {
+        var rects: [CGRect] = []
+        for pid in pids.sorted() {
+            try checkBudget()
+            let pidCaptured = capturedWindows.filter { $0.pid == pid }
+            if pidCaptured.isEmpty {
+                continue
+            }
+            let pidCapturedIDs = Set(pidCaptured.map { $0.windowID })
+            let axApp = AXUIElementCreateApplication(pid)
+            let remaining = max(0.05, deadline.timeIntervalSinceNow)
+            AXUIElementSetMessagingTimeout(axApp, Float(min(1.0, remaining)))
+            guard let rawWindows = try strictAttribute(axApp, kAXWindowsAttribute, pid: pid) else {
+                // App exposes no AXWindows attribute: mask any captured windows of this pid in full.
+                for cw in pidCaptured {
+                    rects.append(cw.frame)
+                }
+                continue
+            }
+            guard let axWindows = rawWindows as? [AXUIElement] else {
+                throw MaskingError.incompleteInspection("malformed AXWindows for pid \(pid)")
+            }
+            var inspectedWindows: [InspectedAxWindow] = []
+            var count = 0
+            for window in axWindows {
+                try checkBudget()
+                // Only inspect AX windows whose CGWindowID is actually in the
+                // ScreenCaptureKit filter; excluded/minimized windows cannot
+                // contribute pixels, and any captured window lacking a matching
+                // AX root is masked in full by unmatchedCapturedFrames.
+                guard let winID = axWindowID(window), pidCapturedIDs.contains(winID) else {
+                    continue
+                }
+                let winFrame = try strictFrame(window, pid: pid)
+                var visited: [AxRef: VisitState] = [:]
+                let walkedSubtree = try walk(
+                    window,
+                    depth: 0,
+                    pid: pid,
+                    windowFrame: winFrame,
+                    visited: &visited,
+                    count: &count,
+                    rects: &rects
+                )
+                // Only count the window root as inspected when its entire
+                // subtree was inspected cleanly; otherwise unmatchedCapturedFrames
+                // masks the entire window in full.
+                if walkedSubtree, let winFrame, winFrame.width > 0, winFrame.height > 0 {
+                    inspectedWindows.append(InspectedAxWindow(windowID: winID, frame: winFrame))
+                }
+            }
+            // Any captured window of this pid that could not be matched by
+            // exact CGWindowID and geometry to an inspected AX root is masked in full.
+            rects.append(contentsOf: unmatchedCapturedFrames(captured: pidCaptured, inspected: inspectedWindows))
+        }
+        return rects
+    }
+
+    /// Atomic leaf Accessibility roles that do not enclose child input
+    /// controls. Any other role (including window roots, `AXWebArea`,
+    /// `AXGroup`, `AXScrollArea`, or unknown roles) whose `AXChildren`
+    /// attribute cannot be read causes the enclosing window to fail closed and
+    /// be masked in full.
+    private static let atomicLeafRoles: Set<String> = [
+        "AXStaticText",
+        "AXTextField",
+        "AXSecureTextField",
+        "AXTextArea",
+        "AXSearchField",
+        "AXComboBox",
+        "AXCheckBox",
+        "AXRadioButton",
+        "AXButton",
+        "AXPopUpButton",
+        "AXMenuButton",
+        "AXImage",
+        "AXSlider",
+        "AXIncrementor",
+        "AXProgressIndicator",
+        "AXBusyIndicator",
+        "AXRelevanceIndicator",
+        "AXLevelIndicator",
+        "AXValueIndicator",
+        "AXSplitter",
+        "AXColorWell",
+        "AXMenuItem",
+        "AXLink",
+        "AXHeading",
+        "AXRulerMarker",
+        "AXGrowArea",
+        "AXMatte",
+        "AXSortButton",
+        "AXDisclosureTriangle",
+        "AXMenuBarItem",
+    ]
+
+    @discardableResult
+    private func walk(
+        _ element: AXUIElement,
+        depth: Int,
+        pid: pid_t,
+        windowFrame: CGRect?,
+        visited: inout [AxRef: VisitState],
+        count: inout Int,
+        rects: inout [CGRect]
+    ) throws -> Bool {
+        try checkBudget()
+        let key = AxRef(element: element)
+        if let state = visited[key] {
+            switch state {
+            case .complete:
+                return true
+            case .inProgress, .incomplete:
+                return false
+            }
+        }
+        visited[key] = .inProgress
+        count += 1
+        if count > LiveSensitiveFieldInspector.maxNodesPerApp {
+            throw MaskingError.incompleteInspection(
+                "Accessibility tree for pid \(pid) exceeded masking node limit"
+            )
+        }
+        let role = try strictString(element, kAXRoleAttribute, pid: pid)
+        let subrole = try strictString(element, kAXSubroleAttribute, pid: pid)
+        // A node with neither role nor subrole cannot be safely classified as
+        // non-sensitive; fail closed so the enclosing window is masked in full.
+        if role == nil && subrole == nil {
+            visited[key] = .incomplete
+            return false
+        }
+        var labels: [String?] = []
+        if let role, sensitiveTextInputRoles.contains(role) {
+            labels = [
+                try strictString(element, kAXTitleAttribute, pid: pid),
+                try strictString(element, kAXDescriptionAttribute, pid: pid),
+                try strictString(element, "AXPlaceholderValue", pid: pid),
+                try strictString(element, "AXIdentifier", pid: pid),
+                try strictString(element, kAXHelpAttribute, pid: pid),
+            ]
+            // Also inspect a linked label element exposed via AXTitleUIElement;
+            // fail closed if the attribute is present with an unexpected type.
+            if let titleElRaw = try strictAttribute(element, kAXTitleUIElementAttribute, pid: pid) {
+                guard CFGetTypeID(titleElRaw) == AXUIElementGetTypeID() else {
+                    throw MaskingError.incompleteInspection("malformed AXTitleUIElement for pid \(pid)")
+                }
+                let titleEl = titleElRaw as! AXUIElement
+                if let rawVal = try strictAttribute(titleEl, kAXValueAttribute, pid: pid) {
+                    if let s = rawVal as? String {
+                        labels.append(s)
+                    } else if let attr = rawVal as? NSAttributedString {
+                        labels.append(attr.string)
+                    } else {
+                        throw MaskingError.incompleteInspection("unreadable AXTitleUIElement AXValue for pid \(pid)")
+                    }
+                }
+                labels.append(try strictString(titleEl, kAXTitleAttribute, pid: pid))
+                labels.append(try strictString(titleEl, kAXDescriptionAttribute, pid: pid))
+            }
+        }
+        if isSensitiveField(role: role, subrole: subrole, labels: labels) {
+            if let rect = try strictFrame(element, pid: pid), rect.width > 0, rect.height > 0 {
+                rects.append(rect)
+            } else if let windowFrame, windowFrame.width > 0, windowFrame.height > 0 {
+                rects.append(windowFrame)
+            } else {
+                throw MaskingError.incompleteInspection(
+                    "sensitive field in pid \(pid) has no readable frame"
+                )
+            }
+        }
+        guard let rawKids = try strictAttribute(element, kAXChildrenAttribute, pid: pid) else {
+            // Only known atomic leaf controls (at depth > 0) may omit
+            // AXChildren. A window root or any container role whose children
+            // are unavailable fails closed so the window is masked in full.
+            let leafOk = depth > 0 && role != nil && LiveSensitiveFieldInspector.atomicLeafRoles.contains(role!)
+            visited[key] = leafOk ? .complete : .incomplete
+            return leafOk
+        }
+        guard let kids = rawKids as? [AXUIElement] else {
+            throw MaskingError.incompleteInspection("malformed AXChildren for pid \(pid)")
+        }
+        var allComplete = true
+        if !kids.isEmpty {
+            if depth >= LiveSensitiveFieldInspector.maxDepth {
+                throw MaskingError.incompleteInspection(
+                    "Accessibility tree for pid \(pid) exceeded masking depth limit"
+                )
+            }
+            for child in kids {
+                let childComplete = try walk(
+                    child,
+                    depth: depth + 1,
+                    pid: pid,
+                    windowFrame: windowFrame,
+                    visited: &visited,
+                    count: &count,
+                    rects: &rects
+                )
+                if !childComplete {
+                    allComplete = false
+                }
+            }
+        }
+        visited[key] = allComplete ? .complete : .incomplete
+        return allComplete
+    }
+}
+
+/// Produce a solid black CGImage of the given pixel size for empty scoped
+/// captures without asking ScreenCaptureKit to include any windows.
+private func makeBlackCGImage(width: Int, height: Int) throws -> CGImage {
+    let w = max(1, width)
+    let h = max(1, height)
+    let colorSpace = CGColorSpaceCreateDeviceRGB()
+    let bitmapInfo = CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.premultipliedLast.rawValue
+    guard let ctx = CGContext(
+        data: nil,
+        width: w,
+        height: h,
+        bitsPerComponent: 8,
+        bytesPerRow: w * 4,
+        space: colorSpace,
+        bitmapInfo: bitmapInfo
+    ) else {
+        throw MaskingError.renderFailed("could not allocate black canvas")
+    }
+    ctx.setFillColor(CGColor.black)
+    ctx.fill(CGRect(x: 0, y: 0, width: w, height: h))
+    guard let image = ctx.makeImage() else {
+        throw MaskingError.renderFailed("could not create black canvas image")
+    }
+    return image
+}
+
 func screenshot() throws -> [String: Any] {
     if !CGPreflightScreenCaptureAccess() {
         throw HelperError(code: "PERMISSION_DENIED", message: "Screen Recording access is off", permission: "screenRecording")
     }
     let scope = appScope
+    let requestId = currentRequest
+    if scope != nil && !AXIsProcessTrusted() {
+        throw HelperError(
+            code: "PERMISSION_DENIED",
+            message: "Accessibility access is off, so sensitive fields in scoped screenshots cannot be masked",
+            permission: "accessibility"
+        )
+    }
     let semaphore = DispatchSemaphore(value: 0)
-    var output: Result<Data, HelperError> = .failure(HelperError(code: "HELPER_FAILED", message: "no screenshot"))
+    var output: Result<[String: Any], HelperError> = .failure(HelperError(code: "HELPER_FAILED", message: "no screenshot"))
     Task {
         do {
-            let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
-            guard let display = content.displays.first(where: { $0.displayID == CGMainDisplayID() }) ?? content.displays.first else {
-                throw HelperError(code: "HELPER_FAILED", message: "no display")
-            }
-            // The indicator is ours: keep it out of what the Steward sees.
             let ownPid = ProcessInfo.processInfo.processIdentifier
-            let filter: SCContentFilter
             if let scope {
-                // With an app scope (BOFF-18648) the image is composed of the
-                // approved apps' windows only, on black: other apps, the
-                // desktop and the indicator are never drawn into it.
-                let approved = content.applications.filter { app in
-                    app.processID != ownPid && (scope.contains(app.applicationName.lowercased()) || scope.contains(app.bundleIdentifier.lowercased()))
+                // With an app scope (BOFF-18648, BOFF-18783) ScreenCaptureKit
+                // composes the approved apps' windows whole on black — even
+                // where another app covers them. Inspect every captured
+                // approved window's full Accessibility tree before and after
+                // capture (ignoring occlusion) and discard the image if
+                // masking cannot be verified.
+                let deadline = Date().addingTimeInterval(10.0)
+                let inspector = LiveSensitiveFieldInspector(requestId: requestId, deadline: deadline)
+                var reply: [String: Any]?
+                for attempt in 0..<3 {
+                    if isCancelled(requestId) {
+                        throw HelperError(code: "CANCELLED", message: "cancelled")
+                    }
+                    let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
+                    guard let display = content.displays.first(where: { $0.displayID == CGMainDisplayID() }) ?? content.displays.first else {
+                        throw HelperError(code: "HELPER_FAILED", message: "no display")
+                    }
+                    let approved = content.applications.filter { app in
+                        app.processID != ownPid && (scope.contains(app.applicationName.lowercased()) || scope.contains(app.bundleIdentifier.lowercased()))
+                    }
+                    let approvedPids = Set(approved.map { $0.processID })
+                    // Restrict ScreenCaptureKit strictly to the exact verified
+                    // SCWindow list (`SCContentFilter(display:including:)`), so
+                    // no transient or uninspected window of an approved app can
+                    // ever enter either capture.
+                    let allApprovedSCWindows = content.windows.filter { win in
+                        guard let owner = win.owningApplication else { return false }
+                        return approvedPids.contains(owner.processID)
+                    }
+                    let cgBefore = capturedWindowFrames(for: approvedPids, on: display.frame)
+                    let verifiedBefore: [CapturedWindowFrame]?
+                    var includedSCWindows: [SCWindow] = []
+                    var inventoryDisagreed = false
+                    if let cgBefore {
+                        let cgById = Dictionary(uniqueKeysWithValues: cgBefore.map { ($0.windowID, $0) })
+                        var included: [CapturedWindowFrame] = []
+                        var matchedIDs = Set<CGWindowID>()
+                        for scWin in allApprovedSCWindows {
+                            let onDisplay = scWin.frame.intersects(display.frame)
+                            if let cgWin = cgById[scWin.windowID] {
+                                if windowFramesMatch(cgWin.frame, scWin.frame) {
+                                    included.append(cgWin)
+                                    includedSCWindows.append(scWin)
+                                    matchedIDs.insert(scWin.windowID)
+                                } else {
+                                    inventoryDisagreed = true
+                                }
+                            } else if onDisplay && scWin.frame.width > 0 && scWin.frame.height > 0 {
+                                inventoryDisagreed = true
+                            }
+                        }
+                        if matchedIDs.count != cgBefore.count {
+                            inventoryDisagreed = true
+                        }
+                        included.sort { $0.windowID < $1.windowID }
+                        verifiedBefore = included
+                    } else {
+                        verifiedBefore = nil
+                    }
+                    if inventoryDisagreed {
+                        if attempt >= 2 {
+                            throw HelperError(
+                                code: "HELPER_FAILED",
+                                message: "approved windows kept changing between window inventories while masking; try again"
+                            )
+                        }
+                        try await Task.sleep(nanoseconds: 100_000_000)
+                        continue
+                    }
+                    guard let layersBefore = screenLayers(on: display.frame) else {
+                        throw HelperError(
+                            code: "HELPER_FAILED",
+                            message: "screenshot discarded because on-screen window layers could not be enumerated"
+                        )
+                    }
+                    let occBefore = occludedRectsForApprovedWindows(
+                        captured: verifiedBefore ?? [],
+                        layers: layersBefore,
+                        approvedPids: approvedPids
+                    )
+                    let includedIDs = Set(includedSCWindows.map { $0.windowID })
+                    let filter = includedSCWindows.isEmpty
+                        ? nil
+                        : SCContentFilter(display: display, including: includedSCWindows)
+                    let config = SCStreamConfiguration()
+                    config.backgroundColor = CGColor.black
+                    config.width = display.width
+                    config.height = display.height
+                    // Keep cursor out of scoped confirming captures so pointer
+                    // movement does not perturb pixel-stability verification.
+                    config.showsCursor = false
+                    do {
+                        let (maskedImage, maskedCount) = try await captureAndMaskScreenshot(
+                            displayFrame: display.frame,
+                            capturedWindowsBefore: verifiedBefore,
+                            capturedWindowsAfter: {
+                                guard let cgAfter = capturedWindowFrames(for: approvedPids, on: display.frame) else {
+                                    return nil
+                                }
+                                // Keep only windows that were in the verified
+                                // window-inclusion filter; any removed or moved
+                                // included window trips `after != before`.
+                                return cgAfter.filter { includedIDs.contains($0.windowID) }
+                            },
+                            occludingRectsBefore: occBefore,
+                            occludingRectsAfter: {
+                                guard let layersAfter = screenLayers(on: display.frame) else {
+                                    return nil
+                                }
+                                return occludedRectsForApprovedWindows(
+                                    captured: verifiedBefore ?? [],
+                                    layers: layersAfter,
+                                    approvedPids: approvedPids
+                                )
+                            },
+                            accessibilityTrusted: { AXIsProcessTrusted() },
+                            inspector: inspector,
+                            maskUnstableWindowsOnFinalAttempt: attempt >= 2,
+                            confirmDelayNanoseconds: 35_000_000,
+                            capture: {
+                                if let filter {
+                                    return try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
+                                }
+                                return try makeBlackCGImage(width: display.width, height: display.height)
+                            }
+                        )
+                        let rep = NSBitmapImageRep(cgImage: maskedImage)
+                        guard let png = rep.representation(using: .png, properties: [:]) else {
+                            throw HelperError(code: "HELPER_FAILED", message: "could not encode the screenshot")
+                        }
+                        reply = [
+                            "pngBase64": png.base64EncodedString(),
+                            "masked": maskedCount,
+                            "fullWindowMasking": true,
+                        ]
+                        break
+                    } catch MaskingError.cancelled {
+                        throw HelperError(code: "CANCELLED", message: "cancelled")
+                    } catch MaskingError.windowsChanged {
+                        if attempt >= 2 {
+                            throw HelperError(
+                                code: "HELPER_FAILED",
+                                message: "approved windows or sensitive fields kept changing while masking; try again"
+                            )
+                        }
+                        try await Task.sleep(nanoseconds: 100_000_000)
+                        continue
+                    } catch MaskingError.accessibilityUnavailable {
+                        throw HelperError(
+                            code: "PERMISSION_DENIED",
+                            message: "Accessibility access is off, so sensitive fields in scoped screenshots cannot be masked",
+                            permission: "accessibility"
+                        )
+                    } catch MaskingError.incompleteInspection(let why) {
+                        throw HelperError(
+                            code: "HELPER_FAILED",
+                            message: "screenshot discarded because sensitive fields could not be masked: \(why)"
+                        )
+                    } catch MaskingError.renderFailed(let why) {
+                        throw HelperError(
+                            code: "HELPER_FAILED",
+                            message: "screenshot discarded: \(why)"
+                        )
+                    }
                 }
-                filter = SCContentFilter(display: display, including: approved, exceptingWindows: [])
+                guard let done = reply else {
+                    throw HelperError(code: "HELPER_FAILED", message: "screenshot discarded")
+                }
+                output = .success(done)
             } else {
+                let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+                guard let display = content.displays.first(where: { $0.displayID == CGMainDisplayID() }) ?? content.displays.first else {
+                    throw HelperError(code: "HELPER_FAILED", message: "no display")
+                }
+                // The indicator is ours: keep it out of what the Steward sees.
                 let own = content.windows.filter { $0.owningApplication?.processID == ownPid }
-                filter = SCContentFilter(display: display, excludingWindows: own)
+                let filter = SCContentFilter(display: display, excludingWindows: own)
+                let config = SCStreamConfiguration()
+                config.backgroundColor = CGColor.black
+                config.width = display.width
+                config.height = display.height
+                config.showsCursor = true
+                let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
+                let rep = NSBitmapImageRep(cgImage: image)
+                guard let png = rep.representation(using: .png, properties: [:]) else {
+                    throw HelperError(code: "HELPER_FAILED", message: "could not encode the screenshot")
+                }
+                output = .success(["pngBase64": png.base64EncodedString()])
             }
-            let config = SCStreamConfiguration()
-            config.backgroundColor = CGColor.black
-            config.width = display.width
-            config.height = display.height
-            config.showsCursor = true
-            let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
-            let rep = NSBitmapImageRep(cgImage: image)
-            guard let png = rep.representation(using: .png, properties: [:]) else {
-                throw HelperError(code: "HELPER_FAILED", message: "could not encode the screenshot")
-            }
-            output = .success(png)
         } catch let error as HelperError {
             output = .failure(error)
         } catch {
@@ -547,7 +1093,7 @@ func screenshot() throws -> [String: Any] {
     }
     semaphore.wait()
     switch output {
-    case .success(let png): return ["pngBase64": png.base64EncodedString()]
+    case .success(let payload): return payload
     case .failure(let error): throw error
     }
 }

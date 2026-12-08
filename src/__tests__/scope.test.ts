@@ -124,6 +124,25 @@ describe("app scope on the macOS desk (BOFF-18648)", () => {
     }
   });
 
+  test("a scoped screenshot requires Accessibility for full-window masking and discards unmasked frames (BOFF-18783)", async () => {
+    const noAx = new FakeMacNative({
+      permissions: { screenRecording: true, accessibility: false },
+    });
+    const desk = new MacDeskBackend(noAx);
+    const refused = await scoped(
+      desk,
+      { type: "screenshot" },
+      {
+        apps: ["safari"],
+      },
+    );
+    expect(refused.ok).toBe(false);
+    expect(refused.error?.code).toBe("DESK_OFFLINE");
+    expect(refused.error?.message).toContain("Accessibility");
+    expect(refused.screenshotPng).toBeUndefined();
+    expect(noAx.calls.some((c) => c.method === "screenshot")).toBe(false);
+  });
+
   test("without a scope nothing changes, and no scope is sent", async () => {
     const native = new FakeMacNative();
     const desk = new MacDeskBackend(native);
@@ -302,6 +321,60 @@ describe("the bridge sends the scope with the request", () => {
       code: "LOCAL_CONSENT_OFF",
       message: "app 'Notes' is not on the allow list",
     });
+    await bridge.close();
+  });
+
+  test("scoped screenshot requires verified full-window masking from the helper (BOFF-18783)", async () => {
+    const queue: string[] = [];
+    let wake: (() => void) | null = null;
+    let exit!: () => void;
+    let mode: "masked" | "unverified" = "unverified";
+    const proc: HelperProcess = {
+      write(line) {
+        const req = JSON.parse(line) as { id: number };
+        const pngBase64 = Buffer.from([137, 80, 78, 71]).toString("base64");
+        queue.push(
+          JSON.stringify({
+            id: req.id,
+            ok: true,
+            result:
+              mode === "masked"
+                ? { pngBase64, masked: 1, fullWindowMasking: true }
+                : { pngBase64 },
+          }),
+        );
+        wake?.();
+      },
+      lines: (async function* () {
+        for (;;) {
+          if (!queue.length) await new Promise<void>((r) => (wake = r));
+          wake = null;
+          while (queue.length) yield queue.shift()!;
+        }
+      })(),
+      kill() {
+        exit();
+      },
+      exited: new Promise<void>((resolve) => {
+        exit = resolve;
+      }),
+    };
+    const bridge = createHelperBridge(() => proc);
+    await expect(
+      bridge.screenshot({ appScope: ["safari"] }),
+    ).rejects.toMatchObject({
+      code: "HELPER_FAILED",
+      message:
+        "scoped screenshot lacks verified full-window sensitive-field masking",
+    });
+    // Unscoped screenshots still work without fullWindowMasking.
+    expect(await bridge.screenshot()).toEqual(
+      new Uint8Array([137, 80, 78, 71]),
+    );
+    mode = "masked";
+    expect(await bridge.screenshot({ appScope: ["safari"] })).toEqual(
+      new Uint8Array([137, 80, 78, 71]),
+    );
     await bridge.close();
   });
 });

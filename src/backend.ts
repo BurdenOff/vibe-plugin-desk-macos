@@ -290,7 +290,13 @@ export class MacDeskBackend implements DeskBackend {
       needed = REQUIRED_PERMISSIONS.snapshot;
       job = () => runV3(this.native, action, signal, appScope);
     } else if (isMacV2Action(action)) {
-      needed = REQUIRED_PERMISSIONS[action.type];
+      // Scoped screenshots capture approved windows whole (even when another
+      // app covers them), so full-window sensitive-field masking needs
+      // Accessibility as well as Screen Recording (BOFF-18783).
+      needed =
+        appScope && action.type === "screenshot"
+          ? ["screenRecording", "accessibility"]
+          : REQUIRED_PERMISSIONS[action.type];
       job = () => this.run(action, signal, appScope);
     } else {
       return fail("DESK_OFFLINE", `the macOS desk cannot ${action.type}`);
