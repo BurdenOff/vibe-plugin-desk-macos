@@ -122,20 +122,26 @@ public func windowFramesMatch(_ a: CGRect, _ b: CGRect, tolerance: CGFloat = 2.0
 }
 
 /// Captured windows that cannot be tied to an inspected AX window root by
-/// exact `CGWindowID` and therefore must be masked in full so no uninspected,
-/// background, or overlapping window can expose pixels.
+/// exact `CGWindowID` with matching window geometry and therefore must be
+/// masked in full so no uninspected, stale-geometry, background, or overlapping
+/// window can expose pixels.
 public func unmatchedCapturedFrames(
     captured: [CapturedWindowFrame],
     inspected: [InspectedAxWindow]
 ) -> [CGRect] {
-    var inspectedIDs = Set<CGWindowID>()
+    var inspectedByID: [CGWindowID: [CGRect]] = [:]
     for root in inspected {
         if let id = root.windowID {
-            inspectedIDs.insert(id)
+            inspectedByID[id, default: []].append(root.frame)
         }
     }
     return captured
-        .filter { !inspectedIDs.contains($0.windowID) }
+        .filter { win in
+            guard let axFrames = inspectedByID[win.windowID] else {
+                return true
+            }
+            return !axFrames.contains { windowFramesMatch(win.frame, $0) }
+        }
         .map { $0.frame }
 }
 

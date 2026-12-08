@@ -561,10 +561,12 @@ private struct LiveSensitiveFieldInspector: SensitiveFieldInspector {
         }
     }
 
-    /// Strict AX attribute reader: returns nil only when the attribute is
+    /// Strict AX attribute reader: checks cancellation and deadline before each
+    /// synchronous IPC call, returns nil only when the attribute is
     /// legitimately absent (`.attributeUnsupported` or `.noValue`), and throws
     /// `incompleteInspection` on any error including `.notImplemented`.
     private func strictAttribute(_ element: AXUIElement, _ name: String, pid: pid_t) throws -> AnyObject? {
+        try checkBudget()
         var value: AnyObject?
         let err = AXUIElementCopyAttributeValue(element, name as CFString, &value)
         switch err {
@@ -614,8 +616,13 @@ private struct LiveSensitiveFieldInspector: SensitiveFieldInspector {
         for pid in pids.sorted() {
             try checkBudget()
             let pidCaptured = capturedWindows.filter { $0.pid == pid }
+            if pidCaptured.isEmpty {
+                continue
+            }
             let pidCapturedIDs = Set(pidCaptured.map { $0.windowID })
             let axApp = AXUIElementCreateApplication(pid)
+            let remaining = max(0.05, deadline.timeIntervalSinceNow)
+            AXUIElementSetMessagingTimeout(axApp, Float(min(1.0, remaining)))
             guard let rawWindows = try strictAttribute(axApp, kAXWindowsAttribute, pid: pid) else {
                 // App exposes no AXWindows attribute: mask any captured windows of this pid in full.
                 for cw in pidCaptured {
@@ -627,18 +634,18 @@ private struct LiveSensitiveFieldInspector: SensitiveFieldInspector {
                 throw MaskingError.incompleteInspection("malformed AXWindows for pid \(pid)")
             }
             var inspectedWindows: [InspectedAxWindow] = []
-            var visited = Set<AxRef>()
             var count = 0
             for window in axWindows {
                 try checkBudget()
-                let winID = axWindowID(window)
-                let winFrame = try strictFrame(window, pid: pid)
-                // Skip windows on another display that cannot contribute pixels
-                // to the captured display (unless their id is in pidCaptured).
-                if let winFrame, !winFrame.intersects(displayFrame),
-                   (winID == nil || !pidCapturedIDs.contains(winID!)) {
+                // Only inspect AX windows whose CGWindowID is actually in the
+                // ScreenCaptureKit filter; excluded/minimized windows cannot
+                // contribute pixels, and any captured window lacking a matching
+                // AX root is masked in full by unmatchedCapturedFrames.
+                guard let winID = axWindowID(window), pidCapturedIDs.contains(winID) else {
                     continue
                 }
+                let winFrame = try strictFrame(window, pid: pid)
+                var visited: [AxRef: Bool?] = [:]
                 let walkedSubtree = try walk(
                     window,
                     depth: 0,
@@ -648,15 +655,15 @@ private struct LiveSensitiveFieldInspector: SensitiveFieldInspector {
                     count: &count,
                     rects: &rects
                 )
-                // Only count the window root as inspected when its child
-                // subtree was actually exposed; otherwise unmatchedCapturedFrames
+                // Only count the window root as inspected when its entire
+                // subtree was inspected cleanly; otherwise unmatchedCapturedFrames
                 // masks the entire window in full.
                 if walkedSubtree, let winFrame, winFrame.width > 0, winFrame.height > 0 {
                     inspectedWindows.append(InspectedAxWindow(windowID: winID, frame: winFrame))
                 }
             }
-            // Any captured window of this pid that could not be unambiguously
-            // matched to an inspected AX root is masked in full.
+            // Any captured window of this pid that could not be matched by
+            // exact CGWindowID and geometry to an inspected AX root is masked in full.
             rects.append(contentsOf: unmatchedCapturedFrames(captured: pidCaptured, inspected: inspectedWindows))
         }
         return rects
@@ -706,14 +713,18 @@ private struct LiveSensitiveFieldInspector: SensitiveFieldInspector {
         depth: Int,
         pid: pid_t,
         windowFrame: CGRect?,
-        visited: inout Set<AxRef>,
+        visited: inout [AxRef: Bool?],
         count: inout Int,
         rects: inout [CGRect]
     ) throws -> Bool {
         try checkBudget()
         let key = AxRef(element: element)
-        if visited.contains(key) { return true }
-        visited.insert(key)
+        if let existing = visited[key] {
+            // `nil` marks an in-progress cycle; treat cycles and previously
+            // incomplete subtrees as incomplete so the window fails closed.
+            return existing ?? false
+        }
+        visited[key] = nil
         count += 1
         if count > LiveSensitiveFieldInspector.maxNodesPerApp {
             throw MaskingError.incompleteInspection(
@@ -757,10 +768,9 @@ private struct LiveSensitiveFieldInspector: SensitiveFieldInspector {
             // Only known atomic leaf controls (at depth > 0) may omit
             // AXChildren. A window root or any container role whose children
             // are unavailable fails closed so the window is masked in full.
-            guard depth > 0, let role, LiveSensitiveFieldInspector.atomicLeafRoles.contains(role) else {
-                return false
-            }
-            return true
+            let leafOk = depth > 0 && role != nil && LiveSensitiveFieldInspector.atomicLeafRoles.contains(role!)
+            visited[key] = leafOk
+            return leafOk
         }
         guard let kids = rawKids as? [AXUIElement] else {
             throw MaskingError.incompleteInspection("malformed AXChildren for pid \(pid)")
@@ -787,6 +797,7 @@ private struct LiveSensitiveFieldInspector: SensitiveFieldInspector {
                 }
             }
         }
+        visited[key] = allComplete
         return allComplete
     }
 }

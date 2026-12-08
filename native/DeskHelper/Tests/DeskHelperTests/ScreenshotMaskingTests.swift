@@ -215,6 +215,16 @@ final class ScreenshotMaskingTests: XCTestCase {
             ),
             [win1.frame, win2.frame]
         )
+        // Stale AX geometry: even when CGWindowID matches, a disagreed frame
+        // must not trust field-level rects and masks the captured window in full.
+        let shiftedFrame = CGRect(x: 40, y: 10, width: 200, height: 150)
+        XCTAssertEqual(
+            unmatchedCapturedFrames(
+                captured: [win1],
+                inspected: [InspectedAxWindow(windowID: 1, frame: shiftedFrame)]
+            ),
+            [win1.frame]
+        )
     }
 
     func testNonZeroDisplayOriginCoordinateMapping() {
