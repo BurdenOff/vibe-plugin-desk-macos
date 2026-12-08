@@ -101,8 +101,11 @@ private let secretNameRegex: NSRegularExpression = {
 }()
 
 private func normalizeSecretLabel(_ text: String) -> String {
-    let range = NSRange(text.startIndex..<text.endIndex, in: text)
-    return camelBoundaryRegex.stringByReplacingMatches(in: text, options: [], range: range, withTemplate: "$1$3 $2$4")
+    let separated = text
+        .replacingOccurrences(of: "_", with: " ")
+        .replacingOccurrences(of: "-", with: " ")
+    let range = NSRange(separated.startIndex..<separated.endIndex, in: separated)
+    return camelBoundaryRegex.stringByReplacingMatches(in: separated, options: [], range: range, withTemplate: "$1$3 $2$4")
 }
 
 /// Whether an Accessibility element holds sensitive input that must be blacked
@@ -368,25 +371,64 @@ public func blackOutRects(
     return (out, masked)
 }
 
+/// Compute the regions of `captured` approved windows that are covered by any
+/// non-approved window above them in front-to-back `layers` order.
+public func occludedRectsForApprovedWindows(
+    captured: [CapturedWindowFrame],
+    layers: [ScreenLayer],
+    approvedPids: Set<pid_t>
+) -> [CGRect] {
+    var occluded: [CGRect] = []
+    for win in captured {
+        // Every non-approved layer that appears before `win` in front-to-back
+        // order covers `win` where their bounds intersect.
+        var covering: [CGRect] = []
+        var foundWin = false
+        for layer in layers {
+            if layer.pid == win.pid && windowFramesMatch(layer.bounds, win.frame) {
+                foundWin = true
+                break
+            }
+            if !approvedPids.contains(layer.pid) {
+                let hit = win.frame.intersection(layer.bounds)
+                if !hit.isNull && hit.width > 0 && hit.height > 0 {
+                    covering.append(hit)
+                }
+            }
+        }
+        if foundWin {
+            occluded.append(contentsOf: covering)
+        } else {
+            occluded.append(win.frame)
+        }
+    }
+    return occluded
+}
+
 /// Capture and mask all sensitive fields across every captured approved window
 /// in a scoped macOS screenshot:
-///   1. Enumerates windows and inspects AX sensitive fields BEFORE capture;
-///   2. Captures `frame1`, waits `confirmDelayNanoseconds` (e.g. >2 display
-///      vsync frames on live macOS so any AX-ahead-of-compositor update has
-///      flushed to WindowServer), and captures a confirming `frame2`;
-///   3. Re-enumerates windows and re-inspects AX sensitive fields AFTER `frame2`;
-///   4. Compares `frame1` and `frame2` pixel-for-pixel:
+///   1. Enumerates windows, occlusion rects and AX sensitive fields BEFORE capture;
+///   2. Captures `frame1`, re-inspects AX sensitive fields (`rectsMid`), waits
+///      `confirmDelayNanoseconds` (e.g. >2 display vsync frames on live macOS
+///      so any AX-ahead-of-compositor update flushes to WindowServer), and
+///      captures a confirming `frame2`;
+///   3. Re-enumerates windows, occlusion rects and AX sensitive fields AFTER `frame2`;
+///   4. Verifies `rectsBefore == rectsMid == rectsAfter` and compares `frame1`
+///      and `frame2` pixel-for-pixel:
 ///      - If pixels outside tracked windows changed, always discard (`windowsChanged`);
 ///      - If pixels inside a tracked window changed and `maskUnstableWindowsOnFinalAttempt`
 ///        is `false`, throw `windowsChanged` so the caller retries;
 ///      - If `maskUnstableWindowsOnFinalAttempt` is `true` (final attempt with
 ///        stable windows and AX rects), conservatively mask every changing window
 ///        in full rather than failing the entire display for an animating chart/video;
-///   5. Blacks out all verified sensitive (and any unstable/unmatched) rectangles.
+///   5. Blacks out all verified sensitive fields, any occluded regions covered
+///      by non-approved windows, and any unmatched/unstable windows.
 public func captureAndMaskScreenshot(
     displayFrame: CGRect,
     capturedWindowsBefore: [CapturedWindowFrame]?,
     capturedWindowsAfter: () -> [CapturedWindowFrame]?,
+    occludingRectsBefore: [CGRect] = [],
+    occludingRectsAfter: () -> [CGRect]? = { [] },
     accessibilityTrusted: () -> Bool,
     inspector: SensitiveFieldInspector,
     maskUnstableWindowsOnFinalAttempt: Bool = false,
@@ -400,6 +442,7 @@ public func captureAndMaskScreenshot(
         throw MaskingError.incompleteInspection("could not enumerate on-screen windows before capture")
     }
     let pids = Set(before.map { $0.pid })
+    let occBefore = normalizeMaskRects(occludingRectsBefore, displayFrame: displayFrame)
     let rectsBefore = before.isEmpty
         ? []
         : normalizeMaskRects(
@@ -408,6 +451,20 @@ public func captureAndMaskScreenshot(
         )
 
     let frame1 = try await capture()
+
+    guard accessibilityTrusted() else {
+        throw MaskingError.accessibilityUnavailable
+    }
+    let rectsMid = before.isEmpty
+        ? []
+        : normalizeMaskRects(
+            try inspector.sensitiveRects(for: pids, capturedWindows: before, displayFrame: displayFrame),
+            displayFrame: displayFrame
+        )
+    guard rectsMid == rectsBefore else {
+        throw MaskingError.windowsChanged
+    }
+
     if !before.isEmpty && confirmDelayNanoseconds > 0 {
         try await Task.sleep(nanoseconds: confirmDelayNanoseconds)
     }
@@ -420,6 +477,13 @@ public func captureAndMaskScreenshot(
         throw MaskingError.incompleteInspection("could not enumerate on-screen windows after capture")
     }
     guard after == before else {
+        throw MaskingError.windowsChanged
+    }
+    guard let rawOccAfter = occludingRectsAfter() else {
+        throw MaskingError.incompleteInspection("could not enumerate occluding windows after capture")
+    }
+    let occAfter = normalizeMaskRects(rawOccAfter, displayFrame: displayFrame)
+    guard occAfter == occBefore else {
         throw MaskingError.windowsChanged
     }
     let rectsAfter = before.isEmpty
@@ -437,7 +501,7 @@ public func captureAndMaskScreenshot(
         throw MaskingError.windowsChanged
     }
 
-    var finalMasks = rectsAfter
+    var finalMasks = normalizeMaskRects(rectsAfter + occAfter, displayFrame: displayFrame)
     if !stability.unstableWindowFrames.isEmpty {
         if maskUnstableWindowsOnFinalAttempt {
             // Conservatively mask every window whose pixels kept changing in

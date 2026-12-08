@@ -92,6 +92,8 @@ final class ScreenshotMaskingTests: XCTestCase {
         XCTAssertTrue(isSensitiveField(role: "AXTextField", subrole: nil, labels: ["pinCode"]))
         XCTAssertTrue(isSensitiveField(role: "AXTextField", subrole: nil, labels: ["Pass Code"]))
         XCTAssertTrue(isSensitiveField(role: "AXTextField", subrole: nil, labels: ["userPin"]))
+        XCTAssertTrue(isSensitiveField(role: "AXTextField", subrole: nil, labels: ["login_pin"]))
+        XCTAssertTrue(isSensitiveField(role: "AXTextField", subrole: nil, labels: ["pin_code"]))
         XCTAssertFalse(isSensitiveField(role: "AXIncrementor", subrole: nil, labels: ["Quantity"]))
         XCTAssertFalse(isSensitiveField(role: "AXTextField", subrole: nil, labels: ["First Name", "Address"]))
         XCTAssertFalse(isSensitiveField(role: "AXStaticText", subrole: nil, labels: ["Password"]))
@@ -158,6 +160,7 @@ final class ScreenshotMaskingTests: XCTestCase {
         // unmasked pixel stands out immediately against black (0, 0, 0).
         let captured = try makeSolidImage(width: 800, height: 600, r: 0, g: 1, b: 1)
         let inspector = SequenceInspector([
+            .success([coveredPasswordRect, partlyCoveredSecretRect]),
             .success([coveredPasswordRect, partlyCoveredSecretRect]),
             .success([partlyCoveredSecretRect, coveredPasswordRect]),
         ])
@@ -297,7 +300,7 @@ final class ScreenshotMaskingTests: XCTestCase {
                 capturedWindowsBefore: [winBefore],
                 capturedWindowsAfter: { [winMoved] },
                 accessibilityTrusted: { true },
-                inspector: SequenceInspector([.success([])]),
+                inspector: SequenceInspector([.success([]), .success([])]),
                 capture: { imgA }
             )
             XCTFail("expected windowsChanged")
@@ -338,6 +341,7 @@ final class ScreenshotMaskingTests: XCTestCase {
                 inspector: SequenceInspector([
                     .success([CGRect(x: 20, y: 20, width: 60, height: 20)]),
                     .success([CGRect(x: 20, y: 20, width: 60, height: 20)]),
+                    .success([CGRect(x: 20, y: 20, width: 60, height: 20)]),
                 ]),
                 maskUnstableWindowsOnFinalAttempt: false,
                 capture: {
@@ -367,7 +371,7 @@ final class ScreenshotMaskingTests: XCTestCase {
             capturedWindowsBefore: [winBefore, stableWin],
             capturedWindowsAfter: { [winBefore, stableWin] },
             accessibilityTrusted: { true },
-            inspector: SequenceInspector([.success([]), .success([])]),
+            inspector: SequenceInspector([.success([]), .success([]), .success([])]),
             maskUnstableWindowsOnFinalAttempt: true,
             capture: {
                 fallbackCaptures += 1
@@ -379,5 +383,44 @@ final class ScreenshotMaskingTests: XCTestCase {
         XCTAssertEqual(pixelRGB(in: fallbackMasked, x: 50, y: 50).1, 0)
         // Stable window `stableWin` (120..190, 10..90) stays intact (green).
         XCTAssertGreaterThan(pixelRGB(in: fallbackMasked, x: 150, y: 50).1, 200)
+    }
+
+    func testOccludedRegionsOfCoveredApprovedWindowAreBlackedOut() async throws {
+        let approvedPid: pid_t = 100
+        let coveringPid: pid_t = 200
+        let displayFrame = CGRect(x: 0, y: 0, width: 400, height: 300)
+        let approvedWindow = CapturedWindowFrame(
+            windowID: 1,
+            pid: approvedPid,
+            frame: CGRect(x: 20, y: 20, width: 300, height: 220)
+        )
+        let coveringRect = CGRect(x: 160, y: 40, width: 200, height: 180)
+        let layers = [
+            ScreenLayer(pid: coveringPid, bounds: coveringRect),
+            ScreenLayer(pid: approvedPid, bounds: approvedWindow.frame),
+        ]
+        let occ = occludedRectsForApprovedWindows(
+            captured: [approvedWindow],
+            layers: layers,
+            approvedPids: [approvedPid]
+        )
+        XCTAssertEqual(occ, [CGRect(x: 160, y: 40, width: 160, height: 180)])
+
+        let captured = try makeSolidImage(width: 400, height: 300, r: 0, g: 1, b: 1)
+        let (masked, count) = try await captureAndMaskScreenshot(
+            displayFrame: displayFrame,
+            capturedWindowsBefore: [approvedWindow],
+            capturedWindowsAfter: { [approvedWindow] },
+            occludingRectsBefore: occ,
+            occludingRectsAfter: { occ },
+            accessibilityTrusted: { true },
+            inspector: SequenceInspector([.success([]), .success([]), .success([])]),
+            capture: { captured }
+        )
+        XCTAssertEqual(count, 1)
+        // Covered region (160..320, 40..220) is blacked out even without AX entries.
+        XCTAssertEqual(pixelRGB(in: masked, x: 200, y: 100).1, 0)
+        // Uncovered region (40, 40) stays intact.
+        XCTAssertGreaterThan(pixelRGB(in: masked, x: 40, y: 40).1, 200)
     }
 }

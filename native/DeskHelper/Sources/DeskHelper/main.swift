@@ -518,6 +518,24 @@ private func axWindowID(_ element: AXUIElement) -> CGWindowID? {
 /// On-screen windows belonging to `pids` that intersect `displayFrame`, sorted
 /// deterministically by window id for before/after geometry checks (BOFF-18783).
 /// Returns `nil` if window enumeration fails (never masquerading as empty).
+func screenLayers(on displayFrame: CGRect) -> [ScreenLayer]? {
+    guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+        return nil
+    }
+    var layers: [ScreenLayer] = []
+    for info in list {
+        guard let pid = (info[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value,
+              pid != helperPid else { continue }
+        if let alpha = (info[kCGWindowAlpha as String] as? NSNumber)?.doubleValue, alpha <= 0 { continue }
+        guard let raw = info[kCGWindowBounds as String] as? NSDictionary,
+              let bounds = CGRect(dictionaryRepresentation: raw),
+              bounds.width > 0, bounds.height > 0,
+              bounds.intersects(displayFrame) else { continue }
+        layers.append(ScreenLayer(pid: pid, bounds: bounds))
+    }
+    return layers
+}
+
 func capturedWindowFrames(for pids: Set<pid_t>, on displayFrame: CGRect) -> [CapturedWindowFrame]? {
     if pids.isEmpty { return [] }
     guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
@@ -561,12 +579,21 @@ private struct LiveSensitiveFieldInspector: SensitiveFieldInspector {
         }
     }
 
-    /// Strict AX attribute reader: checks cancellation and deadline before each
-    /// synchronous IPC call, returns nil only when the attribute is
-    /// legitimately absent (`.attributeUnsupported` or `.noValue`), and throws
-    /// `incompleteInspection` on any error including `.notImplemented`.
+    private enum VisitState {
+        case inProgress
+        case complete
+        case incomplete
+    }
+
+    /// Strict AX attribute reader: checks cancellation and deadline, applies
+    /// the remaining messaging timeout to the queried element, returns nil only
+    /// when the attribute is legitimately absent (`.attributeUnsupported` or
+    /// `.noValue`), and throws `incompleteInspection` on any error including
+    /// `.notImplemented`.
     private func strictAttribute(_ element: AXUIElement, _ name: String, pid: pid_t) throws -> AnyObject? {
         try checkBudget()
+        let remaining = max(0.05, deadline.timeIntervalSinceNow)
+        AXUIElementSetMessagingTimeout(element, Float(min(1.0, remaining)))
         var value: AnyObject?
         let err = AXUIElementCopyAttributeValue(element, name as CFString, &value)
         switch err {
@@ -645,7 +672,7 @@ private struct LiveSensitiveFieldInspector: SensitiveFieldInspector {
                     continue
                 }
                 let winFrame = try strictFrame(window, pid: pid)
-                var visited: [AxRef: Bool?] = [:]
+                var visited: [AxRef: VisitState] = [:]
                 let walkedSubtree = try walk(
                     window,
                     depth: 0,
@@ -713,18 +740,21 @@ private struct LiveSensitiveFieldInspector: SensitiveFieldInspector {
         depth: Int,
         pid: pid_t,
         windowFrame: CGRect?,
-        visited: inout [AxRef: Bool?],
+        visited: inout [AxRef: VisitState],
         count: inout Int,
         rects: inout [CGRect]
     ) throws -> Bool {
         try checkBudget()
         let key = AxRef(element: element)
-        if let existing = visited[key] {
-            // `nil` marks an in-progress cycle; treat cycles and previously
-            // incomplete subtrees as incomplete so the window fails closed.
-            return existing ?? false
+        if let state = visited[key] {
+            switch state {
+            case .complete:
+                return true
+            case .inProgress, .incomplete:
+                return false
+            }
         }
-        visited[key] = nil
+        visited[key] = .inProgress
         count += 1
         if count > LiveSensitiveFieldInspector.maxNodesPerApp {
             throw MaskingError.incompleteInspection(
@@ -733,6 +763,12 @@ private struct LiveSensitiveFieldInspector: SensitiveFieldInspector {
         }
         let role = try strictString(element, kAXRoleAttribute, pid: pid)
         let subrole = try strictString(element, kAXSubroleAttribute, pid: pid)
+        // A node with neither role nor subrole cannot be safely classified as
+        // non-sensitive; fail closed so the enclosing window is masked in full.
+        if role == nil && subrole == nil {
+            visited[key] = .incomplete
+            return false
+        }
         var labels: [String?] = []
         if let role, sensitiveTextInputRoles.contains(role) {
             labels = [
@@ -772,7 +808,7 @@ private struct LiveSensitiveFieldInspector: SensitiveFieldInspector {
             // AXChildren. A window root or any container role whose children
             // are unavailable fails closed so the window is masked in full.
             let leafOk = depth > 0 && role != nil && LiveSensitiveFieldInspector.atomicLeafRoles.contains(role!)
-            visited[key] = leafOk
+            visited[key] = leafOk ? .complete : .incomplete
             return leafOk
         }
         guard let kids = rawKids as? [AXUIElement] else {
@@ -800,7 +836,7 @@ private struct LiveSensitiveFieldInspector: SensitiveFieldInspector {
                 }
             }
         }
-        visited[key] = allComplete
+        visited[key] = allComplete ? .complete : .incomplete
         return allComplete
     }
 }
@@ -863,7 +899,7 @@ func screenshot() throws -> [String: Any] {
                     if isCancelled(requestId) {
                         throw HelperError(code: "CANCELLED", message: "cancelled")
                     }
-                    let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+                    let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
                     guard let display = content.displays.first(where: { $0.displayID == CGMainDisplayID() }) ?? content.displays.first else {
                         throw HelperError(code: "HELPER_FAILED", message: "no display")
                     }
@@ -919,6 +955,17 @@ func screenshot() throws -> [String: Any] {
                         try await Task.sleep(nanoseconds: 100_000_000)
                         continue
                     }
+                    guard let layersBefore = screenLayers(on: display.frame) else {
+                        throw HelperError(
+                            code: "HELPER_FAILED",
+                            message: "screenshot discarded because on-screen window layers could not be enumerated"
+                        )
+                    }
+                    let occBefore = occludedRectsForApprovedWindows(
+                        captured: verifiedBefore ?? [],
+                        layers: layersBefore,
+                        approvedPids: approvedPids
+                    )
                     let includedIDs = Set(includedSCWindows.map { $0.windowID })
                     let filter = includedSCWindows.isEmpty
                         ? nil
@@ -942,6 +989,17 @@ func screenshot() throws -> [String: Any] {
                                 // window-inclusion filter; any removed or moved
                                 // included window trips `after != before`.
                                 return cgAfter.filter { includedIDs.contains($0.windowID) }
+                            },
+                            occludingRectsBefore: occBefore,
+                            occludingRectsAfter: {
+                                guard let layersAfter = screenLayers(on: display.frame) else {
+                                    return nil
+                                }
+                                return occludedRectsForApprovedWindows(
+                                    captured: verifiedBefore ?? [],
+                                    layers: layersAfter,
+                                    approvedPids: approvedPids
+                                )
                             },
                             accessibilityTrusted: { AXIsProcessTrusted() },
                             inspector: inspector,
