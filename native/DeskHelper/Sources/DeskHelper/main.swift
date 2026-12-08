@@ -525,13 +525,14 @@ func screenLayers(on displayFrame: CGRect) -> [ScreenLayer]? {
     var layers: [ScreenLayer] = []
     for info in list {
         guard let pid = (info[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value,
-              pid != helperPid else { continue }
+              pid != helperPid,
+              let winId = (info[kCGWindowNumber as String] as? NSNumber)?.uint32Value else { continue }
         if let alpha = (info[kCGWindowAlpha as String] as? NSNumber)?.doubleValue, alpha <= 0 { continue }
         guard let raw = info[kCGWindowBounds as String] as? NSDictionary,
               let bounds = CGRect(dictionaryRepresentation: raw),
               bounds.width > 0, bounds.height > 0,
               bounds.intersects(displayFrame) else { continue }
-        layers.append(ScreenLayer(pid: pid, bounds: bounds))
+        layers.append(ScreenLayer(windowID: winId, pid: pid, bounds: bounds))
     }
     return layers
 }
@@ -628,7 +629,9 @@ private struct LiveSensitiveFieldInspector: SensitiveFieldInspector {
         var position = CGPoint.zero
         var size = CGSize.zero
         guard AXValueGetValue(posVal as! AXValue, .cgPoint, &position),
-              AXValueGetValue(sizeVal as! AXValue, .cgSize, &size) else {
+              AXValueGetValue(sizeVal as! AXValue, .cgSize, &size),
+              position.x.isFinite, position.y.isFinite,
+              size.width.isFinite, size.height.isFinite else {
             throw MaskingError.incompleteInspection("malformed AX frame in pid \(pid)")
         }
         return CGRect(origin: position, size: size)

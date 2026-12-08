@@ -53,10 +53,12 @@ public struct InspectedAxWindow: Equatable {
 /// An on-screen window layer (front to back, top-left screen points), matching
 /// `Scope.swift`'s `ScreenWindow`.
 public struct ScreenLayer: Equatable {
+    public let windowID: CGWindowID
     public let pid: pid_t
     public let bounds: CGRect
 
-    public init(pid: pid_t, bounds: CGRect) {
+    public init(windowID: CGWindowID = 0, pid: pid_t, bounds: CGRect) {
+        self.windowID = windowID
         self.pid = pid
         self.bounds = bounds
     }
@@ -100,12 +102,15 @@ private let secretNameRegex: NSRegularExpression = {
     return try! NSRegularExpression(pattern: pattern, options: [.caseInsensitive])
 }()
 
+private let separatorRunRegex: NSRegularExpression = {
+    return try! NSRegularExpression(pattern: #"[\s_./-]+"#, options: [])
+}()
+
 private func normalizeSecretLabel(_ text: String) -> String {
-    let separated = text
-        .replacingOccurrences(of: "_", with: " ")
-        .replacingOccurrences(of: "-", with: " ")
-    let range = NSRange(separated.startIndex..<separated.endIndex, in: separated)
-    return camelBoundaryRegex.stringByReplacingMatches(in: separated, options: [], range: range, withTemplate: "$1$3 $2$4")
+    let range1 = NSRange(text.startIndex..<text.endIndex, in: text)
+    let split = camelBoundaryRegex.stringByReplacingMatches(in: text, options: [], range: range1, withTemplate: "$1$3 $2$4")
+    let range2 = NSRange(split.startIndex..<split.endIndex, in: split)
+    return separatorRunRegex.stringByReplacingMatches(in: split, options: [], range: range2, withTemplate: " ")
 }
 
 /// Whether an Accessibility element holds sensitive input that must be blacked
@@ -325,10 +330,13 @@ public func compareFramesAgainstWindows(
 
 /// Paint every rectangle in `screenRects` solid opaque black onto a copy of
 /// `image` and return the masked image plus the number of rectangles painted.
+/// When `allowedFrames` is provided, every pixel outside those verified window
+/// frames is also forced solid black by clipping the draw to `allowedFrames`.
 public func blackOutRects(
     in image: CGImage,
     screenRects: [CGRect],
-    displayFrame: CGRect
+    displayFrame: CGRect,
+    allowedFrames: [CGRect]? = nil
 ) throws -> (image: CGImage, maskedCount: Int) {
     let width = image.width
     let height = image.height
@@ -348,8 +356,33 @@ public func blackOutRects(
     ) else {
         throw MaskingError.renderFailed("could not create CoreGraphics context for masking")
     }
-    ctx.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
-    ctx.setFillColor(CGColor(colorSpace: colorSpace, components: [0, 0, 0, 1])!)
+    let black = CGColor(colorSpace: colorSpace, components: [0, 0, 0, 1])!
+    let fullRect = CGRect(x: 0, y: 0, width: width, height: height)
+    ctx.setFillColor(black)
+    ctx.fill(fullRect)
+    if let allowedFrames {
+        var clipRects: [CGRect] = []
+        for frame in allowedFrames {
+            if let px = mapScreenRectToImagePixels(
+                frame,
+                displayFrame: displayFrame,
+                imageWidth: width,
+                imageHeight: height
+            ) {
+                let cgY = CGFloat(height) - (px.origin.y + px.size.height)
+                clipRects.append(CGRect(x: px.origin.x, y: cgY, width: px.size.width, height: px.size.height))
+            }
+        }
+        if !clipRects.isEmpty {
+            ctx.saveGState()
+            ctx.clip(to: clipRects)
+            ctx.draw(image, in: fullRect)
+            ctx.restoreGState()
+        }
+    } else {
+        ctx.draw(image, in: fullRect)
+    }
+    ctx.setFillColor(black)
     var masked = 0
     for rect in screenRects {
         guard let px = mapScreenRectToImagePixels(
@@ -372,7 +405,8 @@ public func blackOutRects(
 }
 
 /// Compute the regions of `captured` approved windows that are covered by any
-/// non-approved window above them in front-to-back `layers` order.
+/// non-approved window above them in front-to-back `layers` order (matching
+/// each captured window strictly by `CGWindowID`).
 public func occludedRectsForApprovedWindows(
     captured: [CapturedWindowFrame],
     layers: [ScreenLayer],
@@ -385,7 +419,7 @@ public func occludedRectsForApprovedWindows(
         var covering: [CGRect] = []
         var foundWin = false
         for layer in layers {
-            if layer.pid == win.pid && windowFramesMatch(layer.bounds, win.frame) {
+            if layer.windowID == win.windowID {
                 foundWin = true
                 break
             }
@@ -513,8 +547,10 @@ public func captureAndMaskScreenshot(
         }
     }
 
-    if before.isEmpty {
-        return (frame2, 0)
-    }
-    return try blackOutRects(in: frame2, screenRects: finalMasks, displayFrame: displayFrame)
+    return try blackOutRects(
+        in: frame2,
+        screenRects: finalMasks,
+        displayFrame: displayFrame,
+        allowedFrames: before.map { $0.frame }
+    )
 }

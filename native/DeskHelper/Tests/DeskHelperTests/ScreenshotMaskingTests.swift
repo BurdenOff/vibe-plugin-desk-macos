@@ -94,6 +94,9 @@ final class ScreenshotMaskingTests: XCTestCase {
         XCTAssertTrue(isSensitiveField(role: "AXTextField", subrole: nil, labels: ["userPin"]))
         XCTAssertTrue(isSensitiveField(role: "AXTextField", subrole: nil, labels: ["login_pin"]))
         XCTAssertTrue(isSensitiveField(role: "AXTextField", subrole: nil, labels: ["pin_code"]))
+        XCTAssertTrue(isSensitiveField(role: "AXTextField", subrole: nil, labels: ["API - Key"]))
+        XCTAssertTrue(isSensitiveField(role: "AXTextField", subrole: nil, labels: ["Pass  Code"]))
+        XCTAssertTrue(isSensitiveField(role: "AXTextField", subrole: nil, labels: ["Card / Number"]))
         XCTAssertFalse(isSensitiveField(role: "AXIncrementor", subrole: nil, labels: ["Quantity"]))
         XCTAssertFalse(isSensitiveField(role: "AXTextField", subrole: nil, labels: ["First Name", "Address"]))
         XCTAssertFalse(isSensitiveField(role: "AXStaticText", subrole: nil, labels: ["Password"]))
@@ -185,6 +188,9 @@ final class ScreenshotMaskingTests: XCTestCase {
         // edge (x=70..100 -> px 140..200) and its covered right half (px 200..340).
         XCTAssertEqual(pixelRGB(in: masked, x: 145, y: 315).1, 0)
         XCTAssertEqual(pixelRGB(in: masked, x: 335, y: 355).1, 0)
+
+        // Pixels outside verified window bounds (e.g. x=5, y=5) are forced pure black.
+        XCTAssertEqual(pixelRGB(in: masked, x: 10, y: 10).1, 0)
 
         // Uncovered non-sensitive pixel of the approved window remains intact (cyan).
         let safe = pixelRGB(in: masked, x: safePoint.x * 2, y: safePoint.y * 2)
@@ -396,9 +402,26 @@ final class ScreenshotMaskingTests: XCTestCase {
         )
         let coveringRect = CGRect(x: 160, y: 40, width: 200, height: 180)
         let layers = [
-            ScreenLayer(pid: coveringPid, bounds: coveringRect),
-            ScreenLayer(pid: approvedPid, bounds: approvedWindow.frame),
+            ScreenLayer(windowID: 2, pid: coveringPid, bounds: coveringRect),
+            ScreenLayer(windowID: 1, pid: approvedPid, bounds: approvedWindow.frame),
         ]
+        // Also verify same-frame approved windows separated by an unapproved
+        // window match strictly by windowID (so the lower window still gets occluded).
+        let upperApproved = CapturedWindowFrame(windowID: 10, pid: approvedPid, frame: approvedWindow.frame)
+        let lowerApproved = CapturedWindowFrame(windowID: 11, pid: approvedPid, frame: approvedWindow.frame)
+        let sandwichedLayers = [
+            ScreenLayer(windowID: 10, pid: approvedPid, bounds: approvedWindow.frame),
+            ScreenLayer(windowID: 2, pid: coveringPid, bounds: coveringRect),
+            ScreenLayer(windowID: 11, pid: approvedPid, bounds: approvedWindow.frame),
+        ]
+        XCTAssertEqual(
+            occludedRectsForApprovedWindows(
+                captured: [upperApproved, lowerApproved],
+                layers: sandwichedLayers,
+                approvedPids: [approvedPid]
+            ),
+            [CGRect(x: 160, y: 40, width: 160, height: 180)]
+        )
         let occ = occludedRectsForApprovedWindows(
             captured: [approvedWindow],
             layers: layers,
