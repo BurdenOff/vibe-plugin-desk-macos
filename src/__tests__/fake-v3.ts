@@ -371,7 +371,15 @@ export class FakeAxDesk {
     this.refs.clear();
   }
 
-  private match(el: Element): Json {
+  private match(el: Element, withWindow = false): Json {
+    const windowMeta: Json | undefined = withWindow
+      ? {
+          app: el.app.bundleId,
+          title: el.window.title,
+          processName: el.app.name,
+          ...(el.window.subrole ? { className: el.window.subrole } : {}),
+        }
+      : undefined;
     if (el.kind === "window") {
       return {
         ref: this.addRef(el),
@@ -381,6 +389,7 @@ export class FakeAxDesk {
         enabled: true,
         visible: el.window.state !== "minimized",
         bounds: el.window.bounds,
+        ...(windowMeta ? { window: windowMeta } : {}),
       };
     }
     const n = el.node;
@@ -410,6 +419,7 @@ export class FakeAxDesk {
           },
         ],
       },
+      ...(windowMeta ? { window: windowMeta } : {}),
     };
   }
 
@@ -566,7 +576,7 @@ export class FakeAxDesk {
     const max = typeof params["max"] === "number" ? params["max"] : 10;
     this.resetRefs();
     return {
-      matches: found.slice(0, max).map((el) => this.match(el)),
+      matches: found.slice(0, max).map((el) => this.match(el, true)),
       truncated: found.length > max,
     };
   }

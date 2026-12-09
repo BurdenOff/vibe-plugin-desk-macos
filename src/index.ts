@@ -251,9 +251,11 @@ export {
   MacNativeError,
   type MacPermission,
   type MacPermissions,
+  type MacRecordingState,
   MAC_V3_METHODS,
   type MacV3Method,
   type MacViewerKind,
   type MacViewingState,
   type RequestPermissionsOptions,
+  type TypeCallOptions,
 } from "./native.js";

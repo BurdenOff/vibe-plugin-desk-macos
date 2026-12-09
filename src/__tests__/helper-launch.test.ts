@@ -75,7 +75,11 @@ async function connectHelper(path: string): Promise<FakeHelper> {
   };
 }
 
-function hello(token: string, pid = 4242, protocol = 2): string {
+function hello(
+  token: string,
+  pid = 4242,
+  protocol: number = LAUNCH_LIMITS.protocol,
+): string {
   return JSON.stringify({ hello: { token, pid, protocol } });
 }
 
@@ -177,9 +181,12 @@ describe("spawnHelperApp", () => {
     garbled.send("not json");
     const oldProtocol = await connectHelper(path);
     oldProtocol.send(hello(token, 4242, 0));
-    // A helper from before BOFF-18648 speaks protocol 1 and would ignore the app scope.
+    // A helper from before BOFF-18648 speaks protocol 1 and would ignore the app scope;
+    // a helper from before BOFF-19528 speaks protocol 2 and would ignore expectedWindow.
     const scopeless = await connectHelper(path);
     scopeless.send(hello(token, 4242, 1));
+    const unbound = await connectHelper(path);
+    unbound.send(hello(token, 4242, 2));
     const badPid = await connectHelper(path);
     badPid.send(hello(token, 1));
     const noHello = await connectHelper(path);
@@ -192,6 +199,7 @@ describe("spawnHelperApp", () => {
     expect(intruder.received).toEqual([]);
     expect(garbled.received).toEqual([]);
     expect(scopeless.received).toEqual([]);
+    expect(unbound.received).toEqual([]);
     expect(oldProtocol.received).toEqual([]);
     expect(badPid.received).toEqual([]);
     expect(noHello.received).toEqual([]);

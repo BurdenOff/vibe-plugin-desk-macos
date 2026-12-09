@@ -23,7 +23,15 @@
  * A desk contract v3 error also carries `"detail": { ... }` (for example
  * `{ "matches": 0 }` or `{ "reason": "locked" }`).
  */
-import type { DeskTarget } from "@vibecontrols/plugin-sdk/desk";
+import type {
+  DeskIndicatorMode,
+  DeskPickPointOptions,
+  DeskPickPointResult,
+  DeskProviderRecordInput,
+  DeskRecordingState,
+  DeskTarget,
+  DeskWindowBinding,
+} from "@vibecontrols/plugin-sdk/desk";
 
 /** macOS privacy permissions the desk needs (System Settings > Privacy & Security). */
 export interface MacPermissions {
@@ -64,6 +72,7 @@ export type MacTarget = DeskTarget;
 
 /** The indicator the helper draws while a Steward or workflow is in control. */
 export interface MacIndicatorState {
+  stewardId?: string;
   stewardName: string;
   since: string;
   /**
@@ -71,7 +80,12 @@ export interface MacIndicatorState {
    * whole label, "FluidGrids workflow Invoices".
    */
   holderKind?: "workflow";
+  /** Optional additive indicator mode (BOFF-19528); defaults to `"control"`. */
+  mode?: DeskIndicatorMode;
 }
+
+/** On-screen "being recorded" indicator state (BOFF-19528), independent of control and viewing. */
+export type MacRecordingState = DeskRecordingState;
 
 /** Holder kind of a live-view viewer (S-16552a, BOFF-19327). */
 export type MacViewerKind = "workflow" | "steward" | "person";
@@ -98,7 +112,9 @@ export type MacNativeErrorCode =
   | "UNSUPPORTED_ON_DESK"
   | "TIMEOUT"
   // The app scope's refusal (BOFF-18648): the desk meta audits it.
-  | "LOCAL_CONSENT_OFF";
+  | "LOCAL_CONSENT_OFF"
+  // Atomic `expectedWindow` mismatch or locked screen on `type` (P2-17c / BOFF-19528).
+  | "UNEXPECTED_WINDOW";
 
 export class MacNativeError extends Error {
   constructor(
@@ -150,6 +166,11 @@ export interface CallOptions {
   appScope?: readonly string[];
 }
 
+export interface TypeCallOptions extends CallOptions {
+  /** Atomic live window binding verified inside the helper immediately before typing. */
+  expectedWindow?: DeskWindowBinding;
+}
+
 export interface RequestPermissionsOptions extends CallOptions {
   /**
    * Also open System Settings at the pane of the first missing permission.
@@ -184,7 +205,7 @@ export interface MacNativeBridge {
   type(
     text: string,
     target: MacTarget | undefined,
-    options?: CallOptions,
+    options?: TypeCallOptions,
   ): Promise<void>;
   key(keys: readonly string[], options?: CallOptions): Promise<void>;
   scroll(
@@ -203,6 +224,20 @@ export interface MacNativeBridge {
   showIndicator(state: MacIndicatorState | null): Promise<void>;
   /** Show (state) or hide (null) the "being viewed" live-view indicator (BOFF-19327, DR12). */
   showViewing(state: MacViewingState | null): Promise<void>;
+  /** Show (state) or hide (null) the "being recorded" indicator (BOFF-19528). */
+  showRecording(state: MacRecordingState | null): Promise<void>;
+  /**
+   * Subscribe to native local user input for recording (`record_start` /
+   * `record_stop`, BOFF-19528). Filters synthetic events and validates every
+   * helper frame via `parseDeskProviderRecordInput`.
+   */
+  onRecordInput(listener: (event: DeskProviderRecordInput) => void): () => void;
+  /**
+   * Intercept and swallow the person's next mouse click (`pick_point`,
+   * BOFF-19528), returning validated screen coordinates or `null` on cancel,
+   * Escape, abort, or timeout.
+   */
+  pickPoint(options: DeskPickPointOptions): Promise<DeskPickPointResult | null>;
   /**
    * One desk contract v3 call (P2-05m). Resolves with the helper's result,
    * unchecked: `v3.ts` reads it. Rejects with a {@link MacNativeError}.

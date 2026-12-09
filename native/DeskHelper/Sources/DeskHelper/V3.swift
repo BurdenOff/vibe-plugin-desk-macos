@@ -37,6 +37,7 @@
 
 import AppKit
 import ApplicationServices
+import DeskHelperCore
 import Foundation
 
 // MARK: - Limits (mirrored in src/v3.ts)
@@ -119,13 +120,24 @@ struct SessionState {
 
 func sessionState() -> SessionState {
     guard let raw = CGSessionCopyCurrentDictionary() as NSDictionary? else {
-        return SessionState(present: false, locked: false, onConsole: false, user: nil)
+        return SessionState(present: false, locked: true, onConsole: false, user: nil)
     }
-    // "CGSSessionScreenIsLocked" is set (true) only while the screen is locked.
-    let locked = (raw["CGSSessionScreenIsLocked"] as? Bool) ?? false
-    let onConsole = (raw["kCGSSessionOnConsoleKey"] as? Bool) ?? true
+    // Fail closed on indeterminate or mistyped session lock/console state (H3).
+    let locked: Bool
+    if let rawLocked = raw["CGSSessionScreenIsLocked"] {
+        locked = (rawLocked as? Bool) ?? true
+    } else {
+        locked = false
+    }
+    let onConsole = (raw["kCGSSessionOnConsoleKey"] as? Bool) == true
+    let loginDone: Bool
+    if let rawLoginDone = raw["kCGSSessionLoginDoneKey"] {
+        loginDone = (rawLoginDone as? Bool) == true
+    } else {
+        loginDone = true
+    }
     let user = raw["kCGSSessionUserNameKey"] as? String
-    return SessionState(present: true, locked: locked, onConsole: onConsole, user: user)
+    return SessionState(present: loginDone, locked: locked, onConsole: onConsole, user: user)
 }
 
 func session() -> [String: Any] {
@@ -331,8 +343,36 @@ func selectorFor(_ element: AXUIElement) -> [String: Any]? {
     return nil
 }
 
+/// Window metadata (`DeskMatch.window`) for the window owning `element`
+/// (P2-17c / BOFF-19528): `{ app, title, processName, className }`.
+func matchWindowDict(_ element: AXUIElement) -> [String: Any]? {
+    let window = windowOf(element)
+    let pid = window.map(pidOf) ?? pidOf(element)
+    let app = pid > 0 ? NSRunningApplication(processIdentifier: pid) : nil
+    var info: [String: Any] = [:]
+    if let app {
+        let appName = sanitizeDisplayString(appKey(app), maxLen: 1_024)
+        if !appName.isEmpty { info["app"] = appName }
+        if let rawProc = app.executableURL?.lastPathComponent ?? app.localizedName {
+            let proc = sanitizeDisplayString(rawProc, maxLen: 1_024)
+            if !proc.isEmpty { info["processName"] = proc }
+        }
+    }
+    if let window {
+        if let rawTitle = stringAttribute(window, kAXTitleAttribute) {
+            let title = sanitizeDisplayString(rawTitle, maxLen: 1_024)
+            if !title.isEmpty { info["title"] = title }
+        }
+        if let rawSubrole = stringAttribute(window, kAXSubroleAttribute) {
+            let subrole = sanitizeDisplayString(rawSubrole, maxLen: v3MaxSelectorString)
+            if !subrole.isEmpty { info["className"] = subrole }
+        }
+    }
+    return info.isEmpty ? nil : info
+}
+
 /// The contract's DeskMatch for an element, with a fresh ref.
-func matchDict(_ element: AXUIElement, withSelector: Bool = false, visibility: VisibilityContext? = nil) -> [String: Any] {
+func matchDict(_ element: AXUIElement, withSelector: Bool = false, withWindow: Bool = false, visibility: VisibilityContext? = nil) -> [String: Any] {
     let rect = frame(of: element)
     var match: [String: Any] = [
         "ref": addRef(element),
@@ -346,6 +386,7 @@ func matchDict(_ element: AXUIElement, withSelector: Bool = false, visibility: V
     if let subrole = stringAttribute(element, kAXSubroleAttribute), !subrole.isEmpty { match["className"] = subrole }
     if let value = safeValue(element) as? String { match["value"] = value }
     if withSelector, let selector = selectorFor(element) { match["selector"] = selector }
+    if withWindow, let win = matchWindowDict(element) { match["window"] = win }
     return match
 }
 
@@ -631,7 +672,7 @@ func find(_ params: [String: Any]) throws -> [String: Any] {
     for element in found.prefix(limit) { try requireNotAppleMenu(element) }
     // Refs are valid until the next snapshot or find.
     resetRefs()
-    return ["matches": found.prefix(limit).map { matchDict($0, withSelector: true) }, "truncated": found.count > limit]
+    return ["matches": found.prefix(limit).map { matchDict($0, withSelector: true, withWindow: true) }, "truncated": found.count > limit]
 }
 
 /// One attribute value as text, or nil when it has no plain text form.
@@ -1031,6 +1072,7 @@ func openApp(_ params: [String: Any]) throws -> [String: Any] {
     guard let app = opened ?? regularApps(matching: bundleId).first else {
         throw HelperError(code: "HELPER_FAILED", message: "macOS did not open \(bundleId)")
     }
+    markHelperActivation(pid: app.processIdentifier)
 
     // An app that was running and is only brought to the front shows no new
     // window: wait a little for one, not the full time.
