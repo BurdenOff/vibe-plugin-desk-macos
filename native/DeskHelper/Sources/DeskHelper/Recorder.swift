@@ -64,21 +64,55 @@ func markHelperActivation(pid: pid_t) {
     helperActivations.mark(pid: pid)
 }
 
+// MARK: - Local Kill-Switch Epoch (M3)
+
+private final class KillEpochTracker: @unchecked Sendable {
+    private let lock = NSLock()
+    private var epoch: UInt64 = 0
+
+    func current() -> UInt64 {
+        lock.lock()
+        defer { lock.unlock() }
+        return epoch
+    }
+
+    @discardableResult
+    func bump() -> UInt64 {
+        lock.lock()
+        defer { lock.unlock() }
+        epoch &+= 1
+        return epoch
+    }
+}
+
+private let killEpochs = KillEpochTracker()
+
+func currentKillEpoch() -> UInt64 {
+    killEpochs.current()
+}
+
+@discardableResult
+func bumpKillEpoch() -> UInt64 {
+    killEpochs.bump()
+}
+
 // MARK: - Authoritative AX Classification & Expected Window Verification
 
-/// Authoritative AX check on the currently focused UI element (DR10).
-/// Always fails closed to `"secret"` on `AXSecureTextField` (role or subrole)
-/// and `"unknown"` when unverifiable or if the foreground process changed
-/// since capture time.
-func classifyFocusedFieldSecret(expectedFrontPid: pid_t) -> String {
-    guard expectedFrontPid > 0 else { return "unknown" }
-    guard NSWorkspace.shared.frontmostApplication?.processIdentifier == expectedFrontPid else {
+/// Capture-time authoritative AX check on the currently focused UI element of
+/// `frontPid` (DR10 / H1). Uses a per-application `AXUIElement` with a short
+/// 50 ms messaging timeout (never mutating the system-wide AX timeout) so
+/// classification is bound to the exact event at capture time and fails closed
+/// to `"secret"` on `AXSecureTextField` or `"unknown"` when unverifiable.
+func classifyFocusedFieldSecretAtCapture(frontPid: pid_t) -> String {
+    guard frontPid > 0, frontPid != helperPid else { return "unknown" }
+    guard NSWorkspace.shared.frontmostApplication?.processIdentifier == frontPid else {
         return "unknown"
     }
-    let system = AXUIElementCreateSystemWide()
+    let appElement = AXUIElementCreateApplication(frontPid)
+    AXUIElementSetMessagingTimeout(appElement, 0.05)
     var focusedRaw: AnyObject?
     let focusedStatus = AXUIElementCopyAttributeValue(
-        system,
+        appElement,
         kAXFocusedUIElementAttribute as CFString,
         &focusedRaw
     )
@@ -89,10 +123,10 @@ func classifyFocusedFieldSecret(expectedFrontPid: pid_t) -> String {
         return "unknown"
     }
     let element = raw as! AXUIElement
-    guard pidOf(element) == expectedFrontPid else {
+    guard pidOf(element) == frontPid else {
         return "unknown"
     }
-    AXUIElementSetMessagingTimeout(element, 0.25)
+    AXUIElementSetMessagingTimeout(element, 0.05)
 
     var roleRaw: AnyObject?
     let roleStatus = AXUIElementCopyAttributeValue(element, kAXRoleAttribute as CFString, &roleRaw)
@@ -107,8 +141,8 @@ func classifyFocusedFieldSecret(expectedFrontPid: pid_t) -> String {
         || subroleStatus == .attributeUnsupported
         || subroleStatus == .noValue
 
-    // Confirm foreground process did not shift during AX IPC.
-    guard NSWorkspace.shared.frontmostApplication?.processIdentifier == expectedFrontPid else {
+    // Confirm foreground process did not shift during the bounded AX lookup.
+    guard NSWorkspace.shared.frontmostApplication?.processIdentifier == frontPid else {
         return "unknown"
     }
     return classifyAxFieldSecret(
@@ -140,18 +174,60 @@ func focusedWindowTitle(of app: NSRunningApplication) -> String? {
     return stringAttribute(window, kAXTitleAttribute)
 }
 
-/// Pinned live identity of a verified `expectedWindow`, checked before each
-/// typed chunk and used for PID-directed event delivery (`CGEvent.postToPid`).
+/// Pinned live identity of a verified `expectedWindow`: requires BOTH a live
+/// `pid_t` AND a non-nil `CGWindowID` (never degrading to PID-only pinning, H2).
 struct VerifiedExpectedWindow: Equatable {
     let pid: pid_t
-    let windowID: CGWindowID?
+    let windowID: CGWindowID
+}
+
+/// Non-blocking WindowServer check that `windowID` is currently the topmost
+/// visible standard-layer window owned by `pid` (H2).
+private func isWindowTopmostForPid(windowID: CGWindowID, pid: pid_t) -> Bool {
+    guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+        return false
+    }
+    for info in list {
+        guard let ownerPid = (info[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value,
+              ownerPid == pid,
+              let layer = (info[kCGWindowLayer as String] as? NSNumber)?.intValue,
+              layer == 0,
+              let winNum = (info[kCGWindowNumber as String] as? NSNumber)?.uint32Value
+        else { continue }
+        if let alpha = (info[kCGWindowAlpha as String] as? NSNumber)?.doubleValue, alpha <= 0 { continue }
+        return winNum == windowID
+    }
+    return false
+}
+
+/// Non-blocking final gate immediately before `CGEvent.postToPid`: re-verifies
+/// cancellation, unlocked Aqua session, foreground PID, and WindowServer
+/// topmost window ID without performing blocking app AX IPC (H2).
+func verifyLiveBeforePost(_ pinned: VerifiedExpectedWindow) throws {
+    try checkCancelled()
+    let sess = sessionState()
+    if !sess.present || !sess.onConsole || sess.locked {
+        throw HelperError(
+            code: "UNEXPECTED_WINDOW",
+            message: "screen is locked or session is not active; refusing to type",
+            detail: ["reason": sess.locked ? "locked" : (sess.present ? "not_on_console" : "no_session")]
+        )
+    }
+    guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pinned.pid,
+          isWindowTopmostForPid(windowID: pinned.windowID, pid: pinned.pid)
+    else {
+        throw HelperError(
+            code: "UNEXPECTED_WINDOW",
+            message: "frontmost window changed immediately before typing; refusing to type",
+            detail: ["reason": "window_mismatch"]
+        )
+    }
+    try checkCancelled()
 }
 
 /// Atomically verify the live frontmost application, focused AX window
-/// (`CGWindowID` and title), and `CGSessionCopyCurrentDictionary` screen-lock
-/// state against `binding`. Throws `UNEXPECTED_WINDOW` if mismatched, drifted
-/// from `pinned`, or screen locked, and checks request cancellation before and
-/// after AX IPC.
+/// (non-nil `CGWindowID` and exact title), WindowServer topmost ordering, and
+/// `CGSessionCopyCurrentDictionary` screen-lock state against `binding`.
 @discardableResult
 func requireExpectedWindow(
     _ binding: ExpectedWindowBinding,
@@ -179,18 +255,11 @@ func requireExpectedWindow(
             : nil
         try checkCancelled()
 
-        let pinnedMatches: Bool
-        if let pinned {
-            if frontPid != pinned.pid {
-                pinnedMatches = false
-            } else if let pinnedWin = pinned.windowID, currentWinID != pinnedWin {
-                pinnedMatches = false
-            } else {
-                pinnedMatches = true
-            }
-        } else {
-            pinnedMatches = true
-        }
+        // Re-verify non-blocking live session, front PID, and topmost WindowServer
+        // window ID after AX title lookup so a focus switch during AX IPC is caught (H2).
+        let liveSess = sessionState()
+        let liveFrontPid = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
+        let focusedAfterAxID = effectiveFront.flatMap { focusedWindowElement(of: $0) }.flatMap { axWindowID($0) }
 
         let verdict = verifyExpectedWindow(
             binding: binding,
@@ -198,11 +267,19 @@ func requireExpectedWindow(
             localizedName: effectiveFront?.localizedName,
             executableName: effectiveFront?.executableURL?.lastPathComponent,
             windowTitle: title,
-            screenLocked: sess.locked,
-            sessionPresent: sess.present,
-            onConsole: sess.onConsole
+            screenLocked: liveSess.locked,
+            sessionPresent: liveSess.present,
+            onConsole: liveSess.onConsole
         )
-        if pinnedMatches && verdict.matches && frontPid > 0 {
+
+        if let currentWinID,
+           verdict.matches,
+           frontPid > 0,
+           liveFrontPid == frontPid,
+           focusedAfterAxID == currentWinID,
+           isWindowTopmostForPid(windowID: currentWinID, pid: frontPid),
+           (pinned == nil || (pinned!.pid == frontPid && pinned!.windowID == currentWinID))
+        {
             return VerifiedExpectedWindow(pid: frontPid, windowID: currentWinID)
         }
         if Date() >= deadline {
@@ -227,10 +304,14 @@ private struct RecordedPointerSnapshot: Sendable {
     let capturedAt: Date
 }
 
+private enum RecordedKeyPayload: Sendable {
+    case key([String])
+    case text(redactedText: String, fieldSecret: String)
+}
+
 private struct RecordedKeySnapshot: Sendable {
     let generation: UInt64
-    let classification: RecordedKeyClassification
-    let frontPid: pid_t
+    let payload: RecordedKeyPayload
     let capturedAt: Date
 }
 
@@ -299,10 +380,16 @@ final class InputRecorder: @unchecked Sendable {
         stateLock.unlock()
     }
 
-    func start() throws -> [String: Any] {
+    func start(expectedKillEpoch: UInt64) throws -> [String: Any] {
         try requireAccessibility()
         try requireUsableSession()
+        guard expectedKillEpoch == currentKillEpoch() else {
+            throw HelperError(code: "CANCELLED", message: "stopped by local kill switch")
+        }
         let generation: UInt64 = try onMain {
+            guard expectedKillEpoch == currentKillEpoch() else {
+                throw HelperError(code: "CANCELLED", message: "stopped by local kill switch")
+            }
             if let existing = self.currentActiveGeneration() {
                 return existing
             }
@@ -413,15 +500,8 @@ final class InputRecorder: @unchecked Sendable {
             guard let self else { return }
             defer { self.releaseQueueSlot() }
             guard self.isCurrentGeneration(snap.generation) else { return }
-            switch snap.classification {
+            switch snap.payload {
             case .key(let keys):
-                if !isNonCharacterKeyChord(keys) {
-                    let fieldSecret = classifyFocusedFieldSecret(expectedFrontPid: snap.frontPid)
-                    guard self.isCurrentGeneration(snap.generation) else { return }
-                    // Suppress character-bearing chords in secure or unverifiable fields (DR10 / H1).
-                    if fieldSecret != "plain" { return }
-                }
-                guard self.isCurrentGeneration(snap.generation) else { return }
                 emit([
                     "event": "record_input",
                     "generation": Int(truncatingIfNeeded: snap.generation),
@@ -432,17 +512,13 @@ final class InputRecorder: @unchecked Sendable {
                     ],
                 ])
 
-            case .text(let rawText):
-                let fieldSecret = classifyFocusedFieldSecret(expectedFrontPid: snap.frontPid)
-                guard self.isCurrentGeneration(snap.generation) else { return }
-                // DR10 fail-closed: redact BOTH "secret" and "unknown" before IPC (H1).
-                let emittedText = redactRecordedTextIfNeeded(rawText, fieldSecret: fieldSecret)
+            case .text(let redactedText, let fieldSecret):
                 emit([
                     "event": "record_input",
                     "generation": Int(truncatingIfNeeded: snap.generation),
                     "input": [
                         "kind": "text",
-                        "text": emittedText,
+                        "text": redactedText,
                         "fieldSecret": fieldSecret,
                         "at": formatIsoTimestamp(snap.capturedAt),
                     ],
@@ -552,11 +628,26 @@ final class InputRecorder: @unchecked Sendable {
                 return
             }
             let frontPid = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
+            // Classify and redact synchronously at capture time before queuing so
+            // a same-process focus change can never reclassify an earlier secret
+            // keystroke as plain text (DR10 / H1).
+            let payload: RecordedKeyPayload
+            switch classified {
+            case .key(let keys):
+                if !isNonCharacterKeyChord(keys) {
+                    let fieldSecret = classifyFocusedFieldSecretAtCapture(frontPid: frontPid)
+                    if fieldSecret != "plain" { return }
+                }
+                payload = .key(keys)
+            case .text(let rawText):
+                let fieldSecret = classifyFocusedFieldSecretAtCapture(frontPid: frontPid)
+                let safeText = redactRecordedTextIfNeeded(rawText, fieldSecret: fieldSecret)
+                payload = .text(redactedText: safeText, fieldSecret: fieldSecret)
+            }
             enqueueKey(
                 RecordedKeySnapshot(
                     generation: activeGen,
-                    classification: classified,
-                    frontPid: frontPid,
+                    payload: payload,
                     capturedAt: capturedAt
                 )
             )
@@ -600,9 +691,13 @@ final class PointPicker: @unchecked Sendable {
     /// Optional app scope active for this pick request (H5).
     private var pickScope: Set<String>?
 
-    func start(requestId: Int, timeoutMs: Int, scope: Set<String>?) {
+    func start(requestId: Int, timeoutMs: Int, scope: Set<String>?, expectedKillEpoch: UInt64) {
         DispatchQueue.main.async {
             if clearCancelled(requestId) { return }
+            guard expectedKillEpoch == currentKillEpoch() else {
+                replyAsync(requestId, .failure(HelperError(code: "CANCELLED", message: "stopped by local kill switch")))
+                return
+            }
             guard AXIsProcessTrusted() else {
                 replyAsync(
                     requestId,
@@ -748,17 +843,19 @@ final class PointPicker: @unchecked Sendable {
         }
 
         // If a mouseDown was already swallowed, drain ONLY its matching mouseUp
-        // for up to 500 ms so the orphaned release does not leak to the app (M1).
+        // for up to 500 ms so the orphaned release does not leak to the app (M1 / M5).
         if allowDrain && pendingButton != nil && pendingEventNumber != nil {
             pendingResult = nil
             drainingOnly = true
-            if mouseUpDrainWork == nil {
-                let drain = DispatchWorkItem { [weak self] in
-                    self?.teardownTapNow(fromCallback: false)
-                }
-                mouseUpDrainWork = drain
-                DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(500), execute: drain)
+            // Always replace any earlier grace timer (whose activeRequestId guard
+            // is now nil) with an unconditional teardown timer (M5).
+            mouseUpDrainWork?.cancel()
+            mouseUpDrainWork = nil
+            let drain = DispatchWorkItem { [weak self] in
+                self?.teardownTapNow(fromCallback: false)
             }
+            mouseUpDrainWork = drain
+            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(500), execute: drain)
             return
         }
 
@@ -805,23 +902,29 @@ final class PointPicker: @unchecked Sendable {
         guard let reqId = activeRequestId else {
             return Unmanaged.passUnretained(event)
         }
+
+        // Already swallowed mouseDown: ALWAYS swallow its matching mouseUp even
+        // if cancellation arrived simultaneously (M1 / M5).
+        if let captured = pendingResult {
+            if matchesPendingRelease(type: type, event: event) {
+                let cancelled = isCancelled(reqId)
+                completeAndTeardown(result: cancelled ? nil : captured, suppressReply: cancelled, fromCallback: true, allowDrain: false)
+                return nil
+            }
+            if isCancelled(reqId) {
+                completeAndTeardown(result: nil, suppressReply: true, fromCallback: true, allowDrain: true)
+            }
+            return Unmanaged.passUnretained(event)
+        }
+
         if isCancelled(reqId) {
-            completeAndTeardown(result: nil, suppressReply: true, fromCallback: true, allowDrain: true)
+            completeAndTeardown(result: nil, suppressReply: true, fromCallback: true, allowDrain: false)
             return Unmanaged.passUnretained(event)
         }
 
         if type == .keyDown {
             if event.getIntegerValueField(.keyboardEventKeycode) == Int64(kVK_Escape) {
-                completeAndTeardown(result: nil, suppressReply: false, fromCallback: true, allowDrain: true)
-                return nil
-            }
-            return Unmanaged.passUnretained(event)
-        }
-
-        // Already swallowed mouseDown: swallow ONLY its matching mouseUp (M1).
-        if let captured = pendingResult {
-            if matchesPendingRelease(type: type, event: event) {
-                completeAndTeardown(result: captured, suppressReply: false, fromCallback: true, allowDrain: false)
+                completeAndTeardown(result: nil, suppressReply: false, fromCallback: true, allowDrain: false)
                 return nil
             }
             return Unmanaged.passUnretained(event)
@@ -845,8 +948,12 @@ final class PointPicker: @unchecked Sendable {
             default:
                 return Unmanaged.passUnretained(event)
             }
+            let eventNum = event.getIntegerValueField(.mouseEventNumber)
             guard let pt = checkedScreenPoint(x: Double(event.location.x), y: Double(event.location.y)) else {
-                completeAndTeardown(result: nil, suppressReply: false, fromCallback: true, allowDrain: false)
+                // Arrange to drain the matching release since mouseDown is swallowed (M5).
+                pendingButton = button
+                pendingEventNumber = eventNum
+                completeAndTeardown(result: nil, suppressReply: false, fromCallback: true, allowDrain: true)
                 return nil
             }
             // Enforce optional request appScope on picked points without touching
@@ -862,14 +969,16 @@ final class PointPicker: @unchecked Sendable {
                 let point = CGPoint(x: pt.x, y: pt.y)
                 let allowed = isPidAllowed(hitOwner(point)) && isPidAllowed(ownerAt(point, screenWindows()))
                 if !allowed {
-                    completeAndTeardown(result: nil, suppressReply: false, fromCallback: true, allowDrain: false)
+                    pendingButton = button
+                    pendingEventNumber = eventNum
+                    completeAndTeardown(result: nil, suppressReply: false, fromCallback: true, allowDrain: true)
                     return nil
                 }
             }
             let result: [String: Any] = ["x": pt.x, "y": pt.y, "button": button]
             pendingResult = result
             pendingButton = button
-            pendingEventNumber = event.getIntegerValueField(.mouseEventNumber)
+            pendingEventNumber = eventNum
             let grace = DispatchWorkItem { [weak self] in
                 guard let self, self.activeRequestId == reqId, let pending = self.pendingResult else { return }
                 self.completeAndTeardown(result: pending, suppressReply: false, fromCallback: false, allowDrain: false)

@@ -199,6 +199,32 @@ final class RecorderCoreTests: XCTestCase {
                 onConsole: true
             ).matches
         )
+        // Missing executableName fails closed (no fallback to localizedName).
+        XCTAssertFalse(
+            verifyExpectedWindow(
+                binding: binding,
+                bundleId: "com.apple.TextEdit",
+                localizedName: "TextEdit",
+                executableName: nil,
+                windowTitle: "notes.txt",
+                screenLocked: false,
+                sessionPresent: true,
+                onConsole: true
+            ).matches
+        )
+        // Missing bundleId for a dotted bundle-id binding fails closed (no fallback to display name).
+        XCTAssertFalse(
+            verifyExpectedWindow(
+                binding: binding,
+                bundleId: nil,
+                localizedName: "com.apple.TextEdit",
+                executableName: "TextEdit",
+                windowTitle: "notes.txt",
+                screenLocked: false,
+                sessionPresent: true,
+                onConsole: true
+            ).matches
+        )
         // App mismatch refuses.
         XCTAssertFalse(
             verifyExpectedWindow(

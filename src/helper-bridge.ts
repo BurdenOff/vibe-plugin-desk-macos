@@ -299,11 +299,13 @@ export function createHelperBridge(
         ) {
           return;
         }
-        // Reject frames from an older native recording session (H6).
+        // Reject untagged or stale-generation frames fail-closed (H6 / M4).
         const frameGen = msg["generation"];
         if (
-          acknowledgedHelperGen !== null &&
-          (typeof frameGen !== "number" || frameGen !== acknowledgedHelperGen)
+          acknowledgedHelperGen === null ||
+          typeof frameGen !== "number" ||
+          !Number.isSafeInteger(frameGen) ||
+          frameGen !== acknowledgedHelperGen
         ) {
           return;
         }
@@ -650,13 +652,31 @@ export function createHelperBridge(
               }
               return;
             }
-            recordAcknowledged = true;
-            acknowledgedHelperGen =
+            const helperGen =
               isRecord(res) &&
               typeof res["generation"] === "number" &&
-              Number.isInteger(res["generation"])
+              Number.isSafeInteger(res["generation"]) &&
+              res["generation"] > 0
                 ? res["generation"]
                 : null;
+            if (helperGen === null) {
+              // Fail closed if helper did not return a valid session generation (M4).
+              recordActive = false;
+              recordAcknowledged = false;
+              acknowledgedHelperGen = null;
+              recordListeners.clear();
+              if (proc !== null && !closed) {
+                void call("record_stop", {}).catch(() => undefined);
+              }
+              options.onEvent?.({
+                event: "warning",
+                message:
+                  "could not start native recording: helper omitted recording generation",
+              });
+              return;
+            }
+            recordAcknowledged = true;
+            acknowledgedHelperGen = helperGen;
           })
           .catch((err: unknown) => {
             // Stale failure from an earlier session is inert and never stops a newer session (H6).

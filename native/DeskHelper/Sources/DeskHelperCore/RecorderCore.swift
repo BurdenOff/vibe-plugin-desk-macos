@@ -239,29 +239,22 @@ public func verifyExpectedWindow(
     let actualLocalized = norm(localizedName)
     let actualExec = norm(executableName)
 
+    // Strict typed identity matching without cross-type fallbacks (M1):
+    // - Dotted bundle-id bindings MUST match `bundleId` (fail closed if bundleId absent).
+    // - Non-dotted app bindings match `bundleId` or `localizedName`.
+    // - `processName` MUST match `executableName` (fail closed if executableName absent).
     let appMatches: Bool
-    if let actualBundle {
-        if expectedApp.contains(".") {
-            appMatches = actualBundle == expectedApp
-        } else {
-            appMatches = actualBundle == expectedApp || actualLocalized == expectedApp
-        }
+    if expectedApp.contains(".") {
+        appMatches = actualBundle != nil && actualBundle == expectedApp
     } else {
-        appMatches = actualLocalized == expectedApp || actualExec == expectedApp
+        appMatches = (actualBundle != nil && actualBundle == expectedApp)
+            || (actualLocalized != nil && actualLocalized == expectedApp)
     }
     if !appMatches {
         return ExpectedWindowVerdict(matches: false, reason: "window_mismatch")
     }
 
-    let procMatches: Bool
-    if let actualExec {
-        procMatches = actualExec == expectedProc
-    } else if let actualLocalized {
-        procMatches = actualLocalized == expectedProc
-    } else {
-        procMatches = false
-    }
-    if !procMatches {
+    guard let actualExec, actualExec == expectedProc else {
         return ExpectedWindowVerdict(matches: false, reason: "window_mismatch")
     }
 

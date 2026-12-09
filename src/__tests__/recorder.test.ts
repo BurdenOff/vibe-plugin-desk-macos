@@ -382,20 +382,25 @@ describe("helper bridge native recording protocol (onRecordInput)", () => {
   it("refcounts multiple subscribers, isolates throwing listeners, and cleans up on record_start error, crash, and close", async () => {
     const warnings: HelperEvent[] = [];
     let failStart = false;
+    let gen = 0;
     const procs: Array<ReturnType<typeof makeScriptedHelper>> = [];
     const bridge = createHelperBridge(
       () => {
         const h = makeScriptedHelper((req) => {
-          if (req.method === "record_start" && failStart) {
-            return {
-              id: req.id,
-              ok: false,
-              error: {
-                code: "PERMISSION_DENIED",
-                message: "no accessibility",
-                permission: "accessibility",
-              },
-            };
+          if (req.method === "record_start") {
+            if (failStart) {
+              return {
+                id: req.id,
+                ok: false,
+                error: {
+                  code: "PERMISSION_DENIED",
+                  message: "no accessibility",
+                  permission: "accessibility",
+                },
+              };
+            }
+            gen += 1;
+            return ok(req.id, { generation: gen });
           }
           return ok(req.id, null);
         });
@@ -412,9 +417,17 @@ describe("helper bridge native recording protocol (onRecordInput)", () => {
     });
     const unsub2 = bridge.onRecordInput((ev) => void got.push(ev));
     await Bun.sleep(2);
+    // Untagged frame must be dropped fail-closed (M4).
     procs[0]!.push(
       JSON.stringify({
         event: "record_input",
+        input: { kind: "key", keys: ["Escape"] },
+      }),
+    );
+    procs[0]!.push(
+      JSON.stringify({
+        event: "record_input",
+        generation: gen,
         input: { kind: "key", keys: ["Tab"] },
       }),
     );
@@ -478,6 +491,35 @@ describe("helper bridge native recording protocol (onRecordInput)", () => {
     // Subscribing after close is a safe no-op.
     const noopUnsub = bridge.onRecordInput(() => {});
     noopUnsub();
+  });
+
+  it("fails closed when record_start omits recording generation (M4)", async () => {
+    const warnings: HelperEvent[] = [];
+    const helper = makeScriptedHelper((req) => ok(req.id, null));
+    const bridge = createHelperBridge(() => helper.proc, {
+      onEvent: (e) => void warnings.push(e),
+    });
+    const got: DeskProviderRecordInput[] = [];
+    const unsub = bridge.onRecordInput((ev) => void got.push(ev));
+    await Bun.sleep(5);
+    helper.push(
+      JSON.stringify({
+        event: "record_input",
+        input: { kind: "key", keys: ["Enter"] },
+      }),
+    );
+    await Bun.sleep(2);
+    expect(got).toEqual([]);
+    expect(
+      warnings.some(
+        (w) =>
+          w.event === "warning" &&
+          w.message.includes("omitted recording generation"),
+      ),
+    ).toBe(true);
+    expect(helper.written.some((w) => w.method === "record_stop")).toBe(true);
+    unsub();
+    await bridge.close();
   });
 
   it("sends record_stop if unsubscribed before record_start resolves", async () => {
@@ -628,6 +670,18 @@ describe("helper bridge and backend pickPoint", () => {
     await Bun.sleep(2);
     native.completePick({ x: 999_999, y: 1 } as DeskPickPointResult);
     expect(await p).toBeNull();
+  });
+
+  it("MacDeskBackend.pickPoint enforces timeout across stalled permission checks (M6)", async () => {
+    const native = new FakeMacNative();
+    native.hang = "permissions";
+    const backend = new MacDeskBackend(native);
+    const started = performance.now();
+    const res = await backend.pickPoint({ timeoutMs: 25 });
+    const elapsed = performance.now() - started;
+    expect(res).toBeNull();
+    expect(elapsed).toBeLessThan(200);
+    expect(native.calls.some((c) => c.method === "pick_point")).toBe(false);
   });
 });
 

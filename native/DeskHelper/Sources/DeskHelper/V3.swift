@@ -37,6 +37,7 @@
 
 import AppKit
 import ApplicationServices
+import CoreGraphics
 import DeskHelperCore
 import Foundation
 
@@ -118,25 +119,31 @@ struct SessionState {
     let user: String?
 }
 
+/// Strict CFBoolean extractor: rejects plain NSNumber/Int/String values that
+/// Swift's `as? Bool` would otherwise bridge truthily (M2).
+func strictCFBool(_ raw: Any?) -> Bool? {
+    guard let num = raw as? NSNumber, CFGetTypeID(num) == CFBooleanGetTypeID() else {
+        return nil
+    }
+    return num.boolValue
+}
+
 func sessionState() -> SessionState {
     guard let raw = CGSessionCopyCurrentDictionary() as NSDictionary? else {
         return SessionState(present: false, locked: true, onConsole: false, user: nil)
     }
-    // Fail closed on indeterminate or mistyped session lock/console state (H3).
+    // Fail closed on missing, indeterminate, or non-CFBoolean session state (M2).
+    // Note: macOS omits "CGSSessionScreenIsLocked" when unlocked and sets it to
+    // CFBoolean true when locked; if present with a non-CFBoolean type, fail closed.
     let locked: Bool
     if let rawLocked = raw["CGSSessionScreenIsLocked"] {
-        locked = (rawLocked as? Bool) ?? true
+        locked = strictCFBool(rawLocked) ?? true
     } else {
         locked = false
     }
-    let onConsole = (raw["kCGSSessionOnConsoleKey"] as? Bool) == true
-    let loginDone: Bool
-    if let rawLoginDone = raw["kCGSSessionLoginDoneKey"] {
-        loginDone = (rawLoginDone as? Bool) == true
-    } else {
-        loginDone = true
-    }
-    let user = raw["kCGSSessionUserNameKey"] as? String
+    let onConsole = strictCFBool(raw[kCGSessionOnConsoleKey]) == true
+    let loginDone = strictCFBool(raw[kCGSessionLoginDoneKey]) == true
+    let user = raw[kCGSessionUserNameKey] as? String
     return SessionState(present: loginDone, locked: locked, onConsole: onConsole, user: user)
 }
 

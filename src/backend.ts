@@ -652,30 +652,66 @@ export class MacDeskBackend implements DeskBackend {
       return null;
     }
     const gen = ++this.pickGen;
-    const deadline = this.now() + options.timeoutMs;
+    // Monotonic deadline covering BOTH permission checks and native pick (M6).
+    const startedAt = performance.now();
+    const controller = new AbortController();
+    const onExternalAbort = () => controller.abort();
+    options.signal?.addEventListener("abort", onExternalAbort, { once: true });
+    let timedOut = false;
+    let resolveTimeout!: () => void;
+    const timeoutPromise = new Promise<null>((resolve) => {
+      resolveTimeout = () => resolve(null);
+    });
+    const timer = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+      resolveTimeout();
+    }, Math.ceil(options.timeoutMs));
     try {
-      const missing = await this.missingPermissions(
-        ["accessibility"],
-        options.signal,
-      );
-      if (this.pickGen !== gen) return null;
+      const missing = await Promise.race([
+        this.missingPermissions(["accessibility"], controller.signal),
+        timeoutPromise,
+      ]);
+      if (
+        missing === null ||
+        timedOut ||
+        controller.signal.aborted ||
+        this.pickGen !== gen
+      ) {
+        return null;
+      }
       if (missing.length) {
         this.options.onWarn?.(
           permissionMessage("accessibility", this.appLabel),
         );
         return null;
       }
-      const remainingMs = deadline - this.now();
-      if (options.signal?.aborted || remainingMs <= 0) return null;
-      const raw = await this.native.pickPoint({
-        timeoutMs: remainingMs,
-        ...(options.signal ? { signal: options.signal } : {}),
-      });
-      if (this.pickGen !== gen || raw === null) return null;
+      const remainingMs = Math.floor(
+        options.timeoutMs - (performance.now() - startedAt),
+      );
+      if (remainingMs <= 0) return null;
+      const raw = await Promise.race([
+        this.native.pickPoint({
+          timeoutMs: remainingMs,
+          signal: controller.signal,
+        }),
+        timeoutPromise,
+      ]);
+      if (
+        raw === null ||
+        timedOut ||
+        controller.signal.aborted ||
+        this.pickGen !== gen
+      ) {
+        return null;
+      }
       const parsed = parseDeskPickPointResult(raw);
       return parsed.ok ? parsed.value : null;
     } catch {
       return null;
+    } finally {
+      clearTimeout(timer);
+      options.signal?.removeEventListener("abort", onExternalAbort);
     }
   }
 

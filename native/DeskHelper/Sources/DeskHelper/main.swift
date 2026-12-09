@@ -88,7 +88,7 @@ final class LineReader {
             if let newline = buffer.firstIndex(of: 0x0A) {
                 let line = buffer[buffer.startIndex..<newline]
                 buffer.removeSubrange(buffer.startIndex...newline)
-                if droppingOversized {
+                if droppingOversized || line.count > LineReader.maxLineBytes {
                     droppingOversized = false
                     continue
                 }
@@ -101,7 +101,7 @@ final class LineReader {
             let count = chunk.withUnsafeMutableBytes { Darwin.read(fd, $0.baseAddress, $0.count) }
             if count < 0 && errno == EINTR { continue }
             if count <= 0 {
-                if droppingOversized || buffer.isEmpty { return nil }
+                if droppingOversized || buffer.isEmpty || buffer.count > LineReader.maxLineBytes { return nil }
                 let rest = String(decoding: buffer, as: UTF8.self)
                 buffer.removeAll()
                 return rest
@@ -468,11 +468,13 @@ func typeText(_ text: String, target: [String: Any]?, expectedWindow: ExpectedWi
     while index < units.count {
         if isCancelled(currentRequest) { throw HelperError(code: "CANCELLED", message: "cancelled") }
         try requireSameFront(typingPid)
-        if let expectedWindow {
+        if let expectedWindow, let pinnedExpected {
             try requireExpectedWindow(expectedWindow, wait: 0, pinned: pinnedExpected)
+            // Non-blocking final gate immediately before PID-directed delivery (H2).
+            try verifyLiveBeforePost(pinnedExpected)
+        } else if isCancelled(currentRequest) {
+            throw HelperError(code: "CANCELLED", message: "cancelled")
         }
-        // Re-check cancellation immediately before posting after any AX IPC (H2).
-        if isCancelled(currentRequest) { throw HelperError(code: "CANCELLED", message: "cancelled") }
         let chunk = Array(units[index..<min(index + step, units.count)])
         let targetDeliveryPid = pinnedExpected?.pid
         for keyDown in [true, false] {
@@ -1497,7 +1499,9 @@ final class Indicator: NSObject {
     }
 
     @objc func stopPressed() {
-        // Immediately halt native capture locally before notifying the host (H5 / M2).
+        // Advance kill epoch and immediately halt native capture locally before
+        // notifying the host so no already-queued start can re-arm (H5 / M2 / M3).
+        bumpKillEpoch()
         inputRecorder.stop()
         pointPicker.stopAll()
         hideRecording()
@@ -1519,7 +1523,9 @@ var killHotKey: EventHotKeyRef?
 func installKillHotkey() {
     var pressed = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
     let handlerStatus = InstallEventHandler(GetApplicationEventTarget(), { _, _, _ in
-        // Immediately halt native capture locally before notifying the host (H5 / M2).
+        // Advance kill epoch and immediately halt native capture locally before
+        // notifying the host so no already-queued start can re-arm (H5 / M2 / M3).
+        bumpKillEpoch()
         inputRecorder.stop()
         pointPicker.stopAll()
         indicator.hideRecording()
@@ -1573,7 +1579,7 @@ func onMain<T>(_ body: () throws -> T) throws -> T {
     return try DispatchQueue.main.sync(execute: body)
 }
 
-func handle(_ id: Int, _ method: String, _ params: [String: Any]) {
+func handle(_ id: Int, _ method: String, _ params: [String: Any], queuedKillEpoch: UInt64) {
     defer { appScope = nil }
     do {
         // The app scope holds for this request only (BOFF-18648).
@@ -1662,7 +1668,7 @@ func handle(_ id: Int, _ method: String, _ params: [String: Any]) {
             }
             result = nil
         case "record_start":
-            result = try inputRecorder.start()
+            result = try inputRecorder.start(expectedKillEpoch: queuedKillEpoch)
         case "record_stop":
             inputRecorder.stop()
             result = nil
@@ -1719,6 +1725,7 @@ func readLoop(_ reader: LineReader) {
             continue
         }
         if method == "pick_point" {
+            let queuedKillEpoch = currentKillEpoch()
             guard let rawTimeout = params["timeoutMs"] as? NSNumber,
                   CFGetTypeID(rawTimeout) != CFBooleanGetTypeID(),
                   let timeoutMs = params["timeoutMs"] as? Int,
@@ -1736,14 +1743,15 @@ func readLoop(_ reader: LineReader) {
                 replyAsync(id, .failure(HelperError(code: "HELPER_FAILED", message: error.localizedDescription)))
                 continue
             }
-            pointPicker.start(requestId: id, timeoutMs: timeoutMs, scope: scope)
+            pointPicker.start(requestId: id, timeoutMs: timeoutMs, scope: scope, expectedKillEpoch: queuedKillEpoch)
             continue
         }
+        let queuedKillEpoch = currentKillEpoch()
         work.async {
             currentRequest = id
             // Cancelled while it waited its turn: never act on it late.
             if clearCancelled(id) { return }
-            handle(id, method, params)
+            handle(id, method, params, queuedKillEpoch: queuedKillEpoch)
         }
     }
     // The plugin closed the connection (or stdin): the agent is gone.
