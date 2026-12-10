@@ -196,11 +196,11 @@ struct VerifiedExpectedWindow: Equatable {
     let windowID: CGWindowID
 }
 
-/// Non-blocking WindowServer check that `windowID` is currently the topmost
-/// visible window owned by `pid` across standard AND floating-panel layers
-/// (`layer >= 0`), so a same-process floating panel taking focus cannot slip
-/// past the gate (H2 / M1).
-private func isWindowTopmostForPid(windowID: CGWindowID, pid: pid_t) -> Bool {
+/// WindowServer check that `windowID` is the topmost visible window owned by
+/// `pid` across all layers `>= 0` AND is itself a standard `layer == 0` window.
+/// Fails closed if a floating panel (`layer > 0`) is pinned or sits above the
+/// pinned window, or if another window of `pid` moved in front.
+private func isWindowTopmostLayerZeroForPid(windowID: CGWindowID, pid: pid_t) -> Bool {
     guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
         return false
     }
@@ -212,20 +212,31 @@ private func isWindowTopmostForPid(windowID: CGWindowID, pid: pid_t) -> Bool {
               let winNum = (info[kCGWindowNumber as String] as? NSNumber)?.uint32Value
         else { continue }
         if let alpha = (info[kCGWindowAlpha as String] as? NSNumber)?.doubleValue, alpha <= 0 { continue }
-        return winNum == windowID
+        return layer == 0 && winNum == windowID
     }
     return false
 }
 
+/// Read `kAXTitleAttribute` and `kAXMainAttribute` in a single atomic AX IPC
+/// batch so window title and main-window status are sampled together.
+private func readWindowTitleAndMain(_ window: AXUIElement) -> (title: String?, isMain: Bool?) {
+    var rawValues: CFArray?
+    let attrs = [kAXTitleAttribute, kAXMainAttribute] as CFArray
+    guard AXUIElementCopyMultipleAttributeValues(window, attrs, [], &rawValues) == .success,
+          let list = rawValues as? [Any],
+          list.count == 2
+    else {
+        return (nil, nil)
+    }
+    let title = list[0] as? String
+    let isMain = strictCFBool(list[1])
+    return (title, isMain)
+}
+
 /// Atomically verify the live frontmost application, focused AX window
-/// (non-nil `CGWindowID` and exact title), WindowServer topmost ordering across
-/// standard and floating-panel layers (`>= 0`), and `CGSessionCopyCurrentDictionary`
-/// screen-lock state against `binding`.
-///
-/// The required `windowTitle` AX read is always the FINAL blocking AX call;
-/// all subsequent checks before returning (cancellation, unlocked session,
-/// foreground PID, and WindowServer topmost window order) are non-blocking so
-/// no blocking IPC occurs between title verification and event delivery.
+/// (non-nil `CGWindowID`, main status, and exact title in one AX batch),
+/// WindowServer layer-0 topmost ordering (rejecting floating panels), and
+/// `CGSessionCopyCurrentDictionary` screen-lock state against `binding`.
 @discardableResult
 func requireExpectedWindow(
     _ binding: ExpectedWindowBinding,
@@ -248,13 +259,11 @@ func requireExpectedWindow(
         let frontPid = effectiveFront?.processIdentifier ?? 0
         let focusedWin = effectiveFront.flatMap { focusedWindowElement(of: $0) }
         let currentWinID = focusedWin.flatMap { axWindowID($0) }
-        // Read windowTitle as the VERY LAST blocking AX call (M1).
-        let title: String? = (binding.windowTitle != nil)
-            ? focusedWin.flatMap { stringAttribute($0, kAXTitleAttribute) }
-            : nil
+        // Single atomic AX batch reading title + main status as the final AX call.
+        let winMeta: (title: String?, isMain: Bool?) = focusedWin.map { readWindowTitleAndMain($0) } ?? (nil, nil)
 
-        // Strictly non-blocking post-AX checks: cancellation, session lock,
-        // foreground PID, and WindowServer topmost window across layers >= 0.
+        // AX-free final checks: cancellation, session lock, foreground PID, and
+        // WindowServer layer-0 topmost window ordering (no floating panels).
         try checkCancelled()
         let liveSess = sessionState()
         let liveFrontPid = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
@@ -264,7 +273,7 @@ func requireExpectedWindow(
             bundleId: effectiveFront?.bundleIdentifier,
             localizedName: effectiveFront?.localizedName,
             executableName: effectiveFront?.executableURL?.lastPathComponent,
-            windowTitle: title,
+            windowTitle: winMeta.title,
             screenLocked: liveSess.locked,
             sessionPresent: liveSess.present,
             onConsole: liveSess.onConsole
@@ -272,9 +281,10 @@ func requireExpectedWindow(
 
         if let currentWinID,
            verdict.matches,
+           winMeta.isMain != false,
            frontPid > 0,
            liveFrontPid == frontPid,
-           isWindowTopmostForPid(windowID: currentWinID, pid: frontPid),
+           isWindowTopmostLayerZeroForPid(windowID: currentWinID, pid: frontPid),
            (pinned == nil || (pinned!.pid == frontPid && pinned!.windowID == currentWinID))
         {
             try checkCancelled()

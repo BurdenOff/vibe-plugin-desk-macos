@@ -494,9 +494,9 @@ func typeText(_ text: String, target: [String: Any]?, expectedWindow: ExpectedWi
         keyUpEvent?.keyboardSetUnicodeString(stringLength: chunk.count, unicodeString: chunk)
 
         if let expectedWindow, let pinnedExpected {
-            // Single consolidated verification: title read is the last AX call,
-            // followed immediately by non-blocking session, foreground PID,
-            // WindowServer topmost (layers >= 0), and scope checks before post.
+            // Single consolidated verification: atomic AX title+main batch is the
+            // final AX call, followed immediately by AX-free session, foreground
+            // PID, WindowServer layer-0 topmost, and scope checks before post.
             try requireExpectedWindow(expectedWindow, wait: 0, pinned: pinnedExpected)
             try requirePidInScope(pinnedExpected.pid)
             try requireSameFront(pinnedExpected.pid)
