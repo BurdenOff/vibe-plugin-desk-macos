@@ -3,6 +3,13 @@
  * would, and can be told to deny permissions, fail, or hang until aborted.
  */
 import {
+  DESK_V3_LIMITS,
+  type DeskPickPointOptions,
+  type DeskPickPointResult,
+  type DeskProviderRecordInput,
+} from "@vibecontrols/plugin-sdk/desk";
+
+import {
   type CallOptions,
   type MacAppInfo,
   type MacIndicatorState,
@@ -10,10 +17,12 @@ import {
   MacNativeError,
   type MacPermission,
   type MacPermissions,
+  type MacRecordingState,
   type MacSnapshot,
   type MacV3Method,
   type MacViewingState,
   type RequestPermissionsOptions,
+  type TypeCallOptions,
 } from "../native.js";
 import { FakeAxDesk } from "./fake-v3.js";
 
@@ -39,9 +48,39 @@ export class FakeMacNative implements MacNativeBridge {
   hang: string | null = null;
   indicator: MacIndicatorState | null = null;
   viewing: MacViewingState | null = null;
+  recording: MacRecordingState | null = null;
+  /** Title of the frontmost window for fake `expectedWindow` enforcement. */
+  frontWindowTitle: string | undefined = "Start Page";
+  /** Simulated screen lock state for fake `expectedWindow` enforcement. */
+  screenLocked = false;
   closed = false;
   /** The in-memory Mac behind the desk contract v3 methods. */
   readonly desk = new FakeAxDesk();
+  private readonly recordListeners = new Set<
+    (event: DeskProviderRecordInput) => void
+  >();
+  private pendingPick: ((result: DeskPickPointResult | null) => void) | null =
+    null;
+
+  get recordListenerCount(): number {
+    return this.recordListeners.size;
+  }
+
+  get hasPendingPick(): boolean {
+    return this.pendingPick !== null;
+  }
+
+  emitRecordInput(event: DeskProviderRecordInput): void {
+    for (const listener of [...this.recordListeners]) {
+      listener(event);
+    }
+  }
+
+  completePick(result: DeskPickPointResult | null): void {
+    const resolve = this.pendingPick;
+    this.pendingPick = null;
+    resolve?.(result);
+  }
 
   constructor(private readonly options: FakeOptions = {}) {
     this.state = {
@@ -128,8 +167,46 @@ export class FakeMacNative implements MacNativeBridge {
     return this.record("click", args.slice(0, 3), args[3], () => undefined);
   }
 
-  type(...args: Parameters<MacNativeBridge["type"]>) {
-    return this.record("type", args.slice(0, 2), args[2], () => undefined);
+  type(
+    text: string,
+    target: Parameters<MacNativeBridge["type"]>[1],
+    options?: TypeCallOptions,
+  ) {
+    return this.record("type", [text, target], options, () => {
+      const binding = options?.expectedWindow;
+      if (binding) {
+        if (this.screenLocked || this.desk.locked) {
+          throw new MacNativeError(
+            "UNEXPECTED_WINDOW",
+            "screen is locked or session is not active; refusing to type",
+            undefined,
+            { reason: "locked" },
+          );
+        }
+        const appCandidates = [this.front?.bundleId, this.front?.name]
+          .filter((v): v is string => typeof v === "string" && v.length > 0)
+          .map((v) => v.toLowerCase());
+        const procCandidates = [this.front?.name]
+          .filter((v): v is string => typeof v === "string" && v.length > 0)
+          .map((v) => v.toLowerCase());
+        const appMatch = appCandidates.includes(binding.app.toLowerCase());
+        const procMatch = procCandidates.includes(
+          binding.processName.toLowerCase(),
+        );
+        const titleMatch =
+          binding.windowTitle === undefined ||
+          this.frontWindowTitle === binding.windowTitle;
+        if (!appMatch || !procMatch || !titleMatch) {
+          throw new MacNativeError(
+            "UNEXPECTED_WINDOW",
+            "frontmost window does not match expectedWindow; refusing to type",
+            undefined,
+            { reason: "window_mismatch" },
+          );
+        }
+      }
+      return undefined;
+    });
   }
 
   key(...args: Parameters<MacNativeBridge["key"]>) {
@@ -154,13 +231,87 @@ export class FakeMacNative implements MacNativeBridge {
   }
 
   async showIndicator(state: MacIndicatorState | null) {
-    await this.record("indicator", [state], undefined, () => undefined);
+    const prev = this.indicator;
     this.indicator = state;
+    try {
+      await this.record("indicator", [state], undefined, () => undefined);
+    } catch (err) {
+      this.indicator = prev;
+      throw err;
+    }
   }
 
   async showViewing(state: MacViewingState | null) {
-    await this.record("viewing", [state], undefined, () => undefined);
+    const prev = this.viewing;
     this.viewing = state;
+    try {
+      await this.record("viewing", [state], undefined, () => undefined);
+    } catch (err) {
+      this.viewing = prev;
+      throw err;
+    }
+  }
+
+  async showRecording(state: MacRecordingState | null) {
+    const prev = this.recording;
+    this.recording = state;
+    try {
+      await this.record("recording", [state], undefined, () => undefined);
+    } catch (err) {
+      this.recording = prev;
+      throw err;
+    }
+  }
+
+  onRecordInput(listener: (event: DeskProviderRecordInput) => void) {
+    const wasEmpty = this.recordListeners.size === 0;
+    this.recordListeners.add(listener);
+    if (wasEmpty) {
+      this.calls.push({ method: "record_start", args: [] });
+    }
+    let done = false;
+    return () => {
+      if (done) return;
+      done = true;
+      const removed = this.recordListeners.delete(listener);
+      if (removed && this.recordListeners.size === 0) {
+        this.calls.push({ method: "record_stop", args: [] });
+      }
+    };
+  }
+
+  pickPoint(
+    options: DeskPickPointOptions,
+  ): Promise<DeskPickPointResult | null> {
+    this.calls.push({ method: "pick_point", args: [options.timeoutMs] });
+    if (
+      options.signal?.aborted ||
+      !Number.isFinite(options.timeoutMs) ||
+      options.timeoutMs <= 0 ||
+      options.timeoutMs > DESK_V3_LIMITS.pickTimeoutMaxMs
+    ) {
+      return Promise.resolve(null);
+    }
+    if (this.pendingPick) {
+      const prev = this.pendingPick;
+      this.pendingPick = null;
+      prev(null);
+    }
+    return new Promise<DeskPickPointResult | null>((resolve) => {
+      let settled = false;
+      const finish = (result: DeskPickPointResult | null) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        options.signal?.removeEventListener("abort", onAbort);
+        if (this.pendingPick === finish) this.pendingPick = null;
+        resolve(result);
+      };
+      const onAbort = () => finish(null);
+      const timer = setTimeout(() => finish(null), options.timeoutMs);
+      options.signal?.addEventListener("abort", onAbort, { once: true });
+      this.pendingPick = finish;
+    });
   }
 
   v3(

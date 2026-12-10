@@ -43,18 +43,33 @@
  * Fencing, idempotency, timeouts, consent and the kill switch are the desk
  * meta's (`@vibecontrols/vibe-plugin-desk`), not this backend's.
  */
-import type {
-  DeskAction,
-  DeskActionType,
-  DeskBackend,
-  DeskBackendResult,
-  DeskErrorCode,
-  DeskProviderCapabilities,
-  DeskSession,
+import {
+  DESK_INDICATOR_MODES,
+  DESK_V3_LIMITS,
+  type DeskAction,
+  type DeskActionType,
+  type DeskBackend,
+  type DeskBackendResult,
+  type DeskErrorCode,
+  type DeskIndicatorMode,
+  type DeskIndicatorState,
+  type DeskPickPointOptions,
+  type DeskPickPointResult,
+  type DeskProviderCapabilities,
+  type DeskProviderRecordInput,
+  type DeskRecordingState,
+  type DeskSession,
+  type DeskWindowBinding,
+  parseDeskPickPointResult,
+  parseDeskProviderRecordInput,
+  parseDeskRecordingState,
+  parseDeskWindowBinding,
+  resolveDeskFieldSecret,
 } from "@vibecontrols/plugin-sdk/desk";
 
 import {
   type MacAppInfo,
+  type MacIndicatorState,
   type MacNativeBridge,
   MacNativeError,
   type MacPermission,
@@ -178,12 +193,16 @@ export class MacDeskBackend implements DeskBackend {
   /** Honours the desk meta's `context.appScope` (BOFF-18156, BOFF-18648). */
   readonly enforcesAppScope = true;
 
-  /** Desk contract v3: what this provider resolves (section 6). */
+  /** Desk contract v3: what this provider resolves (section 6, BOFF-19528). */
   capabilities(): DeskProviderCapabilities {
     return {
       actions: [...MAC_ACTIONS],
       targetKinds: [...MAC_TARGET_KINDS],
       selectorPlatforms: [...MAC_SELECTOR_PLATFORMS],
+      nativeRecordInput: true,
+      nativePickPoint: true,
+      recordingIndicator: true,
+      enforcesExpectedWindow: true,
     };
   }
 
@@ -208,6 +227,10 @@ export class MacDeskBackend implements DeskBackend {
   private readonly ttlMs: number;
   private readonly appLabel: string;
   private readonly now: () => number;
+  private readonly recordUnsubscribes = new Set<() => void>();
+  private pickGen = 0;
+  private activePickController: AbortController | null = null;
+  private readonly unsubLocalKill?: () => void;
 
   constructor(
     private readonly native: MacNativeBridge,
@@ -217,6 +240,15 @@ export class MacDeskBackend implements DeskBackend {
     this.appLabel = options.appLabel ?? "VibeControls Desk Helper";
     this.repromptAfterMs = options.repromptAfterMs ?? 120_000;
     this.now = options.now ?? Date.now;
+    this.unsubLocalKill = native.onLocalKill?.(() => {
+      // Invalidate any in-flight pickPoint immediately, including during
+      // permission preflight (M3).
+      this.pickGen += 1;
+      if (this.activePickController) {
+        this.activePickController.abort();
+        this.activePickController = null;
+      }
+    });
   }
 
   /** Permission state, from cache when fresh. */
@@ -290,6 +322,53 @@ export class MacDeskBackend implements DeskBackend {
       needed = REQUIRED_PERMISSIONS.snapshot;
       job = () => runV3(this.native, action, signal, appScope);
     } else if (isMacV2Action(action)) {
+      let expectedWindow: DeskWindowBinding | undefined;
+      if (action.type === "type") {
+        const hasActionBinding =
+          Object.hasOwn(action, "expectedWindow") &&
+          action.expectedWindow !== undefined;
+        const hasContextBinding =
+          Object.hasOwn(context, "expectedWindow") &&
+          context.expectedWindow !== undefined;
+        let parsedAction: DeskWindowBinding | undefined;
+        let parsedContext: DeskWindowBinding | undefined;
+        if (hasActionBinding) {
+          const parsed = parseDeskWindowBinding(action.expectedWindow);
+          if (!parsed.ok) {
+            return fail(
+              "UNEXPECTED_WINDOW",
+              `invalid expectedWindow binding: ${parsed.error}`,
+              { reason: "malformed_binding" },
+            );
+          }
+          parsedAction = parsed.value;
+        }
+        if (hasContextBinding) {
+          const parsed = parseDeskWindowBinding(context.expectedWindow);
+          if (!parsed.ok) {
+            return fail(
+              "UNEXPECTED_WINDOW",
+              `invalid expectedWindow binding: ${parsed.error}`,
+              { reason: "malformed_binding" },
+            );
+          }
+          parsedContext = parsed.value;
+        }
+        if (
+          parsedAction &&
+          parsedContext &&
+          (parsedAction.app !== parsedContext.app ||
+            parsedAction.processName !== parsedContext.processName ||
+            parsedAction.windowTitle !== parsedContext.windowTitle)
+        ) {
+          return fail(
+            "UNEXPECTED_WINDOW",
+            "action.expectedWindow conflicts with context.expectedWindow",
+            { reason: "conflicting_binding" },
+          );
+        }
+        expectedWindow = parsedAction ?? parsedContext;
+      }
       // Scoped screenshots capture approved windows whole (even when another
       // app covers them), so full-window sensitive-field masking needs
       // Accessibility as well as Screen Recording (BOFF-18783).
@@ -297,7 +376,7 @@ export class MacDeskBackend implements DeskBackend {
         appScope && action.type === "screenshot"
           ? ["screenRecording", "accessibility"]
           : REQUIRED_PERMISSIONS[action.type];
-      job = () => this.run(action, signal, appScope);
+      job = () => this.run(action, signal, appScope, expectedWindow);
     } else {
       return fail("DESK_OFFLINE", `the macOS desk cannot ${action.type}`);
     }
@@ -319,6 +398,7 @@ export class MacDeskBackend implements DeskBackend {
     action: MacV2Action,
     signal: AbortSignal,
     appScope: readonly string[] | undefined,
+    expectedWindow?: DeskWindowBinding,
   ): Promise<DeskBackendResult> {
     const opts = appScope ? { signal, appScope } : { signal };
     switch (action.type) {
@@ -341,7 +421,11 @@ export class MacDeskBackend implements DeskBackend {
         );
         return { ok: true };
       case "type":
-        await this.native.type(action.text, action.target, opts);
+        await this.native.type(
+          action.text,
+          action.target,
+          expectedWindow ? { ...opts, expectedWindow } : opts,
+        );
         return { ok: true };
       case "key":
         await this.native.key(action.keys, opts);
@@ -386,6 +470,13 @@ export class MacDeskBackend implements DeskBackend {
             err.message,
             readErrorDetail(err.detail),
           );
+        case "UNEXPECTED_WINDOW":
+          // Atomic expectedWindow mismatch or locked screen (P2-17c / BOFF-19528).
+          return fail(
+            "UNEXPECTED_WINDOW",
+            err.message,
+            readErrorDetail(err.detail),
+          );
         case "CANCELLED":
           return fail("TIMEOUT", "the action was cancelled");
         case "PERMISSION_DENIED":
@@ -422,35 +513,41 @@ export class MacDeskBackend implements DeskBackend {
       : null;
   }
 
-  /** Show or hide the "Steward in control" indicator. Never throws. */
-  showIndicator(
-    state: {
-      stewardName: string;
-      since: string;
-      holderKind?: "workflow";
-    } | null,
-  ): void {
-    this.native
-      .showIndicator(
-        state
-          ? {
-              stewardName: state.stewardName,
-              since: state.since,
-              ...(state.holderKind ? { holderKind: state.holderKind } : {}),
-            }
-          : null,
-      )
-      .catch((err: unknown) => {
-        this.options.onWarn?.(
-          `could not update the Steward indicator: ${err instanceof Error ? err.message : String(err)}`,
-        );
-      });
+  /** Show or hide the "Steward in control" (or unified mode) indicator. Never throws. */
+  showIndicator(state: DeskIndicatorState | MacIndicatorState | null): void {
+    let payload: MacIndicatorState | null = null;
+    if (state !== null) {
+      let mode: DeskIndicatorMode | undefined;
+      if (state.mode !== undefined) {
+        if (INDICATOR_MODES.has(state.mode)) {
+          mode = state.mode;
+        } else {
+          this.options.onWarn?.(
+            `ignoring unknown indicator mode: ${String(state.mode)}`,
+          );
+        }
+      }
+      payload = {
+        stewardName: state.stewardName,
+        since: state.since,
+        ...(state.stewardId !== undefined
+          ? { stewardId: state.stewardId }
+          : {}),
+        ...(state.holderKind ? { holderKind: state.holderKind } : {}),
+        ...(mode !== undefined ? { mode } : {}),
+      };
+    }
+    this.native.showIndicator(payload).catch((err: unknown) => {
+      this.options.onWarn?.(
+        `could not update the Steward indicator: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    });
   }
 
   /**
    * Show or hide the "being viewed" live-view indicator (BOFF-19327, DR12).
-   * Independent of `showIndicator`: while both are active the helper draws
-   * both states, and hiding one leaves the other visible. Never throws.
+   * Independent of `showIndicator` and `showRecording`: hiding one leaves the
+   * others visible. Never throws.
    */
   showViewing(state: MacViewingState | null): void {
     this.native
@@ -462,10 +559,215 @@ export class MacDeskBackend implements DeskBackend {
       });
   }
 
+  /**
+   * Show or hide the "being recorded" on-screen indicator (BOFF-19528).
+   * Independent of `showIndicator` and `showViewing`. Never throws.
+   */
+  showRecording(state: DeskRecordingState | null): void {
+    if (state === null) {
+      this.native.showRecording(null).catch((err: unknown) => {
+        this.options.onWarn?.(
+          `could not clear the recording indicator: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      });
+      return;
+    }
+    const parsed = parseDeskRecordingState(state);
+    if (!parsed.ok) {
+      this.options.onWarn?.(
+        `ignoring malformed recording indicator state: ${parsed.error}`,
+      );
+      return;
+    }
+    this.native.showRecording(parsed.value).catch((err: unknown) => {
+      this.options.onWarn?.(
+        `could not update the recording indicator: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    });
+  }
+
+  /**
+   * Subscribe to native local user input for recording (BOFF-19528).
+   * Validates every frame via `parseDeskProviderRecordInput`, fails closed on
+   * malformed frames, and guarantees unsubscribe + `record_stop` on dispose.
+   */
+  onRecordInput(
+    listener: (event: DeskProviderRecordInput) => void,
+  ): () => void {
+    const safeListener = (raw: DeskProviderRecordInput) => {
+      const parsed = parseDeskProviderRecordInput(raw);
+      if (!parsed.ok) return;
+      const event: DeskProviderRecordInput = (() => {
+        if (parsed.value.kind !== "text") return parsed.value;
+        const fieldSecret = resolveDeskFieldSecret(parsed.value);
+        // DR10 fail-closed: redact non-plain text ("secret" or "unknown").
+        const text =
+          fieldSecret === "plain"
+            ? parsed.value.text
+            : "*".repeat(
+                Math.max(
+                  1,
+                  Math.min(
+                    parsed.value.text.length,
+                    DESK_V3_LIMITS.recordTextChars,
+                  ),
+                ),
+              );
+        return {
+          kind: "text",
+          text,
+          fieldSecret,
+          ...(parsed.value.at !== undefined ? { at: parsed.value.at } : {}),
+        };
+      })();
+      try {
+        listener(event);
+      } catch (err) {
+        this.options.onWarn?.(
+          `record input listener threw: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    };
+    const nativeUnsub = this.native.onRecordInput(safeListener);
+    let done = false;
+    const unsubscribe = () => {
+      if (done) return;
+      done = true;
+      this.recordUnsubscribes.delete(unsubscribe);
+      try {
+        nativeUnsub();
+      } catch (err) {
+        this.options.onWarn?.(
+          `could not unsubscribe native recording: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    };
+    this.recordUnsubscribes.add(unsubscribe);
+    return unsubscribe;
+  }
+
+  /**
+   * Intercept and swallow the person's next mouse click on macOS (BOFF-19528).
+   * Returns validated screen pixel coordinates or `null` on cancel, Escape,
+   * abort, timeout, or missing Accessibility permission.
+   */
+  async pickPoint(
+    options: DeskPickPointOptions,
+  ): Promise<DeskPickPointResult | null> {
+    if (
+      options.signal?.aborted ||
+      !Number.isFinite(options.timeoutMs) ||
+      options.timeoutMs <= 0 ||
+      options.timeoutMs > DESK_V3_LIMITS.pickTimeoutMaxMs
+    ) {
+      return null;
+    }
+    const gen = ++this.pickGen;
+    const preflightEpoch = this.native.killEpoch?.() ?? null;
+    if (this.activePickController) {
+      this.activePickController.abort();
+      this.activePickController = null;
+    }
+    // Monotonic deadline covering BOTH permission checks and native pick (M6).
+    const startedAt = performance.now();
+    const controller = new AbortController();
+    this.activePickController = controller;
+    const onExternalAbort = () => controller.abort();
+    options.signal?.addEventListener("abort", onExternalAbort, { once: true });
+    let timedOut = false;
+    let resolveTimeout!: () => void;
+    const timeoutPromise = new Promise<null>((resolve) => {
+      resolveTimeout = () => resolve(null);
+    });
+    const timer = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+      resolveTimeout();
+    }, Math.ceil(options.timeoutMs));
+    try {
+      const missing = await Promise.race([
+        this.missingPermissions(["accessibility"], controller.signal),
+        timeoutPromise,
+      ]);
+      if (
+        missing === null ||
+        timedOut ||
+        controller.signal.aborted ||
+        this.pickGen !== gen
+      ) {
+        return null;
+      }
+      if (missing.length) {
+        this.options.onWarn?.(
+          permissionMessage("accessibility", this.appLabel),
+        );
+        return null;
+      }
+      const postPreflightEpoch = this.native.killEpoch?.() ?? null;
+      // If a local kill happened during permission preflight (including on the
+      // very first pick where preflightEpoch is 0), refuse without arming.
+      if (
+        preflightEpoch !== null &&
+        postPreflightEpoch !== null &&
+        postPreflightEpoch !== preflightEpoch
+      ) {
+        return null;
+      }
+      if (this.native.killEpoch !== undefined && preflightEpoch === null) {
+        return null;
+      }
+      const expectedKillEpoch = preflightEpoch;
+      const remainingMs = Math.floor(
+        options.timeoutMs - (performance.now() - startedAt),
+      );
+      if (remainingMs <= 0) return null;
+      const raw = await Promise.race([
+        this.native.pickPoint({
+          timeoutMs: remainingMs,
+          signal: controller.signal,
+          ...(expectedKillEpoch !== null ? { expectedKillEpoch } : {}),
+        }),
+        timeoutPromise,
+      ]);
+      if (
+        raw === null ||
+        timedOut ||
+        controller.signal.aborted ||
+        this.pickGen !== gen ||
+        performance.now() - startedAt > options.timeoutMs
+      ) {
+        return null;
+      }
+      const parsed = parseDeskPickPointResult(raw);
+      return parsed.ok ? parsed.value : null;
+    } catch {
+      return null;
+    } finally {
+      clearTimeout(timer);
+      options.signal?.removeEventListener("abort", onExternalAbort);
+      if (this.activePickController === controller) {
+        this.activePickController = null;
+      }
+    }
+  }
+
   close(): Promise<void> {
+    this.pickGen += 1;
+    if (this.activePickController) {
+      this.activePickController.abort();
+      this.activePickController = null;
+    }
+    this.unsubLocalKill?.();
+    for (const unsub of [...this.recordUnsubscribes]) {
+      unsub();
+    }
     return this.native.close();
   }
 }
+
+const INDICATOR_MODES: ReadonlySet<DeskIndicatorMode> = new Set(
+  DESK_INDICATOR_MODES,
+);
 
 const VIEWER_KINDS: ReadonlySet<MacViewerKind> = new Set([
   "workflow",

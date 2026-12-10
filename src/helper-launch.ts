@@ -48,10 +48,13 @@ export const LAUNCH_LIMITS = {
   /** macOS limits `sun_path` to 104 bytes, including the terminator. */
   maxSocketPathBytes: 103,
   /**
-   * The wire protocol version the helper must speak. 2 (BOFF-18648): the
-   * helper holds a request's `appScope`; an older helper would ignore it.
+   * The wire protocol version the helper must speak. 3 (BOFF-19528): the
+   * helper enforces atomic `expectedWindow` on `type`, generation-scoped
+   * recording, click-swallowing `pick_point`, and independent `recording`
+   * indicator; an older helper (protocol <= 2) would silently ignore
+   * `expectedWindow`.
    */
-  protocol: 2,
+  protocol: 3,
 } as const;
 
 /** One `open` run, as {@link spawnHelperApp} sees it. */

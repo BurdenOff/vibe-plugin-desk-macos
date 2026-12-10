@@ -40,6 +40,7 @@ import {
   type DeskTreeSnapshot,
   type DeskWindow,
   type DeskWindowState,
+  parseDeskMatchWindow,
 } from "@vibecontrols/plugin-sdk/desk";
 
 import {
@@ -229,6 +230,12 @@ export function readMatch(value: unknown): DeskMatch | null {
   if (typeof ref !== "string" || typeof role !== "string" || bounds === null)
     return null;
   const selector = readSelector(value["selector"]);
+  let window: DeskMatch["window"];
+  if (value["window"] !== undefined) {
+    const parsedWindow = parseDeskMatchWindow(value["window"]);
+    if (!parsedWindow.ok) return null;
+    if (Object.keys(parsedWindow.value).length > 0) window = parsedWindow.value;
+  }
   return {
     ref,
     role,
@@ -245,6 +252,7 @@ export function readMatch(value: unknown): DeskMatch | null {
     visible: visible === true,
     bounds,
     ...(selector ? { selector } : {}),
+    ...(window ? { window } : {}),
   };
 }
 

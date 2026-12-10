@@ -72,11 +72,13 @@ func emit(_ object: [String: Any]) {
     outputLock.unlock()
 }
 
-/// Reads newline-terminated lines from a file descriptor.
+/// Reads newline-terminated lines from a file descriptor, bounded by `maxLineBytes`.
 final class LineReader {
+    private static let maxLineBytes = 16 * 1024 * 1024
     private let fd: Int32
     private var buffer = Data()
     private var chunk = [UInt8](repeating: 0, count: 64 * 1024)
+    private var droppingOversized = false
 
     init(fd: Int32) { self.fd = fd }
 
@@ -86,17 +88,32 @@ final class LineReader {
             if let newline = buffer.firstIndex(of: 0x0A) {
                 let line = buffer[buffer.startIndex..<newline]
                 buffer.removeSubrange(buffer.startIndex...newline)
+                if droppingOversized || line.count > LineReader.maxLineBytes {
+                    droppingOversized = false
+                    continue
+                }
                 return String(decoding: line, as: UTF8.self)
+            }
+            if buffer.count > LineReader.maxLineBytes {
+                buffer.removeAll(keepingCapacity: false)
+                droppingOversized = true
             }
             let count = chunk.withUnsafeMutableBytes { Darwin.read(fd, $0.baseAddress, $0.count) }
             if count < 0 && errno == EINTR { continue }
             if count <= 0 {
-                if buffer.isEmpty { return nil }
+                if droppingOversized || buffer.isEmpty || buffer.count > LineReader.maxLineBytes { return nil }
                 let rest = String(decoding: buffer, as: UTF8.self)
                 buffer.removeAll()
                 return rest
             }
-            buffer.append(contentsOf: chunk[0..<count])
+            if !droppingOversized {
+                buffer.append(contentsOf: chunk[0..<count])
+            } else if let newline = chunk[0..<count].firstIndex(of: 0x0A) {
+                droppingOversized = false
+                if newline + 1 < count {
+                    buffer.append(contentsOf: chunk[(newline + 1)..<count])
+                }
+            }
         }
     }
 }
@@ -157,7 +174,11 @@ func reply(_ id: Int, _ result: Result<Any?, HelperError>) {
 // MARK: - Permissions
 
 func permissionState() -> [String: Any] {
-    ["accessibility": AXIsProcessTrusted(), "screenRecording": CGPreflightScreenCaptureAccess()]
+    [
+        "accessibility": AXIsProcessTrusted(),
+        "screenRecording": CGPreflightScreenCaptureAccess(),
+        "killEpoch": Int(truncatingIfNeeded: currentKillEpoch()),
+    ]
 }
 
 /// Ask macOS for the missing permissions. macOS shows its own alert only the
@@ -342,6 +363,7 @@ func focusWindow(_ name: String, _ title: String?) throws -> AXUIElement {
     guard let app = findApp(name) else {
         throw HelperError(code: "TARGET_NOT_FOUND", message: "\(name) is not running", detail: ["matches": 0])
     }
+    markHelperActivation(pid: app.processIdentifier)
     app.activate()
     let axApp = AXUIElementCreateApplication(app.processIdentifier)
     let windows = (attribute(axApp, kAXWindowsAttribute) as? [AXUIElement]) ?? []
@@ -364,10 +386,17 @@ let source = CGEventSource(stateID: .hidSystemState)
 /// `source` otherwise inherits the modifiers of the last event this helper
 /// posted: after Command-A, typed text arrived as Command-shortcuts and no
 /// text appeared (seen on a real Mac, BOFF-17995).
-func post(_ event: CGEvent?, flags: CGEventFlags = []) {
+func post(_ event: CGEvent?, flags: CGEventFlags = [], pid: pid_t? = nil) {
     guard let event else { return }
+    // Stamp synthetic userData marker so the native recorder tap never records
+    // events injected by this helper (BOFF-19528).
+    event.setIntegerValueField(.eventSourceUserData, value: helperSyntheticEventMarker)
     event.flags = flags
-    event.post(tap: .cghidEventTap)
+    if let pid, pid > 0 {
+        event.postToPid(pid)
+    } else {
+        event.post(tap: .cghidEventTap)
+    }
 }
 
 /// Tell the system no modifier is held any more, after a key combination.
@@ -400,8 +429,20 @@ func click(_ target: [String: Any], button: String, count: Int) throws {
     }
 }
 
-func typeText(_ text: String, target: [String: Any]?) throws {
+func typeText(_ text: String, target: [String: Any]?, expectedWindow: ExpectedWindowBinding? = nil) throws {
     try requireAccessibility()
+    if expectedWindow != nil {
+        // Fail closed before focusing or posting anything when screen is locked
+        // or the Aqua session is inactive (P2-17c / BOFF-19528).
+        let sess = sessionState()
+        if !sess.present || !sess.onConsole || sess.locked {
+            throw HelperError(
+                code: "UNEXPECTED_WINDOW",
+                message: "screen is locked or session is not active; refusing to type",
+                detail: ["reason": sess.locked ? "locked" : (sess.present ? "not_on_console" : "no_session")]
+            )
+        }
+    }
     var wanted: pid_t = 0
     if let target {
         let (point, element) = try resolve(target)
@@ -419,19 +460,52 @@ func typeText(_ text: String, target: [String: Any]?) throws {
     // and stop when that app changes (BOFF-18648). After focusing a target
     // its own app may take a moment to come forward.
     let typingPid = try requireFrontInScope(wait: target != nil ? scopeFocusWait : 0, wanted: wanted)
-    // CGEvent carries at most 20 UTF-16 units per event.
-    let step = appScope != nil ? scopedTypeChunk : 20
+    // Atomically verify and pin expectedWindow immediately before posting keystrokes (H2).
+    let pinnedExpected: VerifiedExpectedWindow? = try expectedWindow.map {
+        try requireExpectedWindow($0, wait: target != nil ? scopeFocusWait : 0)
+    }
+    // When both appScope and expectedWindow are active, require the pinned
+    // delivery PID to match the allowlisted foreground PID (M2).
+    if let pinnedExpected {
+        try requirePidInScope(pinnedExpected.pid)
+        if typingPid != 0 && pinnedExpected.pid != typingPid {
+            throw HelperError(
+                code: "UNEXPECTED_WINDOW",
+                message: "pinned window process does not match scoped foreground process; refusing to type",
+                detail: ["reason": "window_mismatch"]
+            )
+        }
+    }
+    let effectiveScopePid = pinnedExpected?.pid ?? typingPid
+    // CGEvent carries at most 20 UTF-16 units per event; use smaller chunks under
+    // expectedWindow or appScope so focus drift / cancellation is caught quickly.
+    let step = expectedWindow != nil ? 8 : (appScope != nil ? scopedTypeChunk : 20)
     let units = Array(text.utf16)
     var index = 0
     while index < units.count {
         if isCancelled(currentRequest) { throw HelperError(code: "CANCELLED", message: "cancelled") }
-        try requireSameFront(typingPid)
+        try requireSameFront(effectiveScopePid)
         let chunk = Array(units[index..<min(index + step, units.count)])
-        for keyDown in [true, false] {
-            let event = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: keyDown)
-            event?.keyboardSetUnicodeString(stringLength: chunk.count, unicodeString: chunk)
-            post(event)
+        // Prepare both CGEvent objects BEFORE the final verification gate so
+        // zero allocations occur between the final check and delivery (M1).
+        let keyDownEvent = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: true)
+        keyDownEvent?.keyboardSetUnicodeString(stringLength: chunk.count, unicodeString: chunk)
+        let keyUpEvent = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: false)
+        keyUpEvent?.keyboardSetUnicodeString(stringLength: chunk.count, unicodeString: chunk)
+
+        if let expectedWindow, let pinnedExpected {
+            // Single consolidated verification: atomic AX title+main batch is the
+            // final AX call, followed immediately by AX-free session, foreground
+            // PID, WindowServer layer-0 topmost, and scope checks before post.
+            try requireExpectedWindow(expectedWindow, wait: 0, pinned: pinnedExpected)
+            try requirePidInScope(pinnedExpected.pid)
+            try requireSameFront(pinnedExpected.pid)
+        } else if isCancelled(currentRequest) {
+            throw HelperError(code: "CANCELLED", message: "cancelled")
         }
+        let targetDeliveryPid = pinnedExpected?.pid
+        post(keyDownEvent, pid: targetDeliveryPid)
+        post(keyUpEvent, pid: targetDeliveryPid)
         index += step
     }
 }
@@ -510,7 +584,7 @@ private struct AxRef: Hashable {
 @_silgen_name("_AXUIElementGetWindow")
 private func _AXUIElementGetWindow(_ element: AXUIElement, _ outWindow: UnsafeMutablePointer<CGWindowID>) -> AXError
 
-private func axWindowID(_ element: AXUIElement) -> CGWindowID? {
+func axWindowID(_ element: AXUIElement) -> CGWindowID? {
     var winID: CGWindowID = 0
     return _AXUIElementGetWindow(element, &winID) == .success && winID != 0 ? winID : nil
 }
@@ -1098,13 +1172,14 @@ func screenshot() throws -> [String: Any] {
     }
 }
 
-// MARK: - Indicator ("Steward in control" and "being viewed")
+// MARK: - Indicator ("Steward in control", "being viewed", and "recording")
 
 final class Indicator: NSObject {
     private struct ControlState {
         let holder: String
         let product: String
         let since: String
+        let mode: String?
     }
 
     private struct ViewingState {
@@ -1112,17 +1187,28 @@ final class Indicator: NSObject {
         let viewers: [String]
     }
 
+    private struct RecordingState {
+        let recordingId: String
+        let label: String
+        let since: String
+        let holderKind: String
+    }
+
     private var statusItem: NSStatusItem?
     private var borders: [NSWindow] = []
+    private var recordingPill: NSPanel?
+    private var recordingPillLabel: NSTextField?
     private var controlState: ControlState?
     private var viewingState: ViewingState?
+    private var recordingState: RecordingState?
+    private var nativeCaptureActive = false
 
     private static let questionScalar: Unicode.Scalar = "?"
 
     private static func cleanText(_ raw: String, maxLen: Int) -> String {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         let scalars = trimmed.unicodeScalars.map { scalar -> Unicode.Scalar in
-            (scalar.value < 0x20 || scalar.value == 0x7F) ? questionScalar : scalar
+            isUnsafeDisplayScalar(scalar) ? questionScalar : scalar
         }
         return String(String(String.UnicodeScalarView(scalars)).prefix(maxLen))
     }
@@ -1136,21 +1222,24 @@ final class Indicator: NSObject {
         return labels
     }
 
-    func show(stewardName: String, since: String, holderKind: String? = nil) {
+    func show(stewardName: String, since: String, holderKind: String? = nil, mode: String? = nil) {
         let cleanSince = Indicator.cleanText(since, maxLen: 64)
+        let cleanMode: String? = (mode == "control" || mode == "viewing" || mode == "recording") ? mode : nil
         if holderKind == "workflow" {
             let name = Indicator.cleanText(stewardName, maxLen: 80)
             controlState = ControlState(
                 holder: name.isEmpty ? "FluidGrids" : name,
                 product: "FluidGrids",
-                since: cleanSince
+                since: cleanSince,
+                mode: cleanMode
             )
         } else {
             let name = Indicator.cleanText(stewardName, maxLen: 60)
             controlState = ControlState(
                 holder: "Steward \(name.isEmpty ? "A Steward" : name)",
                 product: "Steward",
-                since: cleanSince
+                since: cleanSince,
+                mode: cleanMode
             )
         }
         render()
@@ -1174,8 +1263,43 @@ final class Indicator: NSObject {
         render()
     }
 
+    func showRecording(recordingId: String, label: String, since: String, holderKind: String) {
+        let cleanLabel = Indicator.cleanText(label, maxLen: 80)
+        recordingState = RecordingState(
+            recordingId: Indicator.cleanText(recordingId, maxLen: 128),
+            label: cleanLabel.isEmpty ? "FluidGrids recording" : cleanLabel,
+            since: Indicator.cleanText(since, maxLen: 64),
+            holderKind: holderKind == "steward" ? "steward" : "workflow"
+        )
+        render()
+    }
+
+    func hideRecording() {
+        recordingState = nil
+        render()
+    }
+
+    func setNativeCaptureActive(_ active: Bool) {
+        nativeCaptureActive = active
+        render()
+    }
+
+    func isPointInRecordingPill(screenPoint: CGPoint) -> Bool {
+        guard let pill = recordingPill, let primary = NSScreen.screens.first else { return false }
+        let cocoaPoint = NSPoint(x: screenPoint.x, y: primary.frame.height - screenPoint.y)
+        return pill.frame.contains(cocoaPoint)
+    }
+
+    func hideAll() {
+        controlState = nil
+        viewingState = nil
+        recordingState = nil
+        nativeCaptureActive = false
+        teardown()
+    }
+
     private func render() {
-        guard controlState != nil || viewingState != nil else {
+        guard controlState != nil || viewingState != nil || recordingState != nil || nativeCaptureActive else {
             teardown()
             return
         }
@@ -1186,7 +1310,53 @@ final class Indicator: NSObject {
         let borderColor: CGColor
         let stopTitle: String
 
-        if let viewing = viewingState {
+        let isRecording = recordingState != nil || controlState?.mode == "recording" || nativeCaptureActive
+        let activeRecordingLabel: String? = {
+            if let rec = recordingState { return rec.label }
+            if let control = controlState, control.mode == "recording" { return control.holder }
+            if nativeCaptureActive { return "FluidGrids recording" }
+            return nil
+        }()
+
+        if isRecording, let recLabel = activeRecordingLabel {
+            borderColor = NSColor.systemRed.cgColor
+            // Always guarantee explicit "recording" notice wording (Low #1).
+            let explicitLabel = recLabel.localizedCaseInsensitiveContains("recording")
+                ? recLabel
+                : "FluidGrids recording (\(recLabel))"
+            let bannerText = explicitLabel.hasSuffix("Stop") ? explicitLabel : "\(explicitLabel) — Stop"
+            if viewingState != nil {
+                statusItem?.button?.title = "● \(bannerText) (being viewed)"
+            } else {
+                statusItem?.button?.title = "● \(bannerText)"
+            }
+            let recSince = recordingState?.since ?? controlState?.since ?? ""
+            let recHeaderText = recSince.isEmpty ? explicitLabel : "\(explicitLabel) since \(recSince)"
+            let recHeader = NSMenuItem(title: recHeaderText, action: nil, keyEquivalent: "")
+            recHeader.isEnabled = false
+            menu.addItem(recHeader)
+            if let control = controlState, recordingState != nil {
+                let controlHeader = NSMenuItem(
+                    title: "\(control.holder) has controlled this Mac since \(control.since)",
+                    action: nil,
+                    keyEquivalent: ""
+                )
+                controlHeader.isEnabled = false
+                menu.addItem(controlHeader)
+            }
+            if let viewing = viewingState {
+                let viewed = viewing.viewers.isEmpty
+                    ? "being viewed"
+                    : "being viewed (\(viewing.viewers.joined(separator: ", ")))"
+                let viewText = viewing.since.isEmpty
+                    ? "Screen is \(viewed)"
+                    : "Screen is \(viewed) since \(viewing.since)"
+                let viewHeader = NSMenuItem(title: viewText, action: nil, keyEquivalent: "")
+                viewHeader.isEnabled = false
+                menu.addItem(viewHeader)
+            }
+            stopTitle = "Stop recording (kill switch)  ⌃⌥⌘K"
+        } else if let viewing = viewingState {
             let viewed = viewing.viewers.isEmpty
                 ? "being viewed"
                 : "being viewed (\(viewing.viewers.joined(separator: ", ")))"
@@ -1217,6 +1387,17 @@ final class Indicator: NSObject {
                 menu.addItem(viewHeader)
                 stopTitle = "Stop live view (kill switch)  ⌃⌥⌘K"
             }
+        } else if let control = controlState, control.mode == "viewing" {
+            borderColor = NSColor.systemPurple.cgColor
+            statusItem?.button?.title = "◉ Screen is being viewed (\(control.holder))"
+            let header = NSMenuItem(
+                title: "\(control.holder) has viewed this Mac since \(control.since)",
+                action: nil,
+                keyEquivalent: ""
+            )
+            header.isEnabled = false
+            menu.addItem(header)
+            stopTitle = "Stop live view (kill switch)  ⌃⌥⌘K"
         } else if let control = controlState {
             borderColor = NSColor.systemOrange.cgColor
             statusItem?.button?.title = "● \(control.holder) in control"
@@ -1260,6 +1441,77 @@ final class Indicator: NSObject {
                 window.contentView?.layer?.borderColor = borderColor
             }
         }
+
+        if isRecording, let recLabel = activeRecordingLabel {
+            let pillText = recLabel.hasSuffix("— Stop")
+                ? String(recLabel.dropLast("— Stop".count)).trimmingCharacters(in: .whitespaces)
+                : recLabel
+            updateRecordingPill(label: pillText.isEmpty ? "FluidGrids recording" : pillText)
+        } else {
+            hideRecordingPill()
+        }
+    }
+
+    private func updateRecordingPill(label: String) {
+        if let existingLabel = recordingPillLabel {
+            existingLabel.stringValue = "● \(label)"
+            recordingPill?.orderFrontRegardless()
+            return
+        }
+        guard let primary = NSScreen.screens.first else { return }
+        let pillWidth: CGFloat = 320
+        let pillHeight: CGFloat = 34
+        let visible = primary.visibleFrame
+        let rect = NSRect(
+            x: visible.midX - pillWidth / 2,
+            y: visible.maxY - pillHeight - 10,
+            width: pillWidth,
+            height: pillHeight
+        )
+        let panel = NSPanel(
+            contentRect: rect,
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.level = .screenSaver
+        panel.ignoresMouseEvents = false
+        panel.hasShadow = true
+        panel.hidesOnDeactivate = false
+        panel.isFloatingPanel = true
+        panel.becomesKeyOnlyIfNeeded = true
+        panel.isReleasedWhenClosed = false
+        panel.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle]
+
+        let container = NSView(frame: NSRect(origin: .zero, size: rect.size))
+        container.wantsLayer = true
+        container.layer?.backgroundColor = NSColor.systemRed.withAlphaComponent(0.92).cgColor
+        container.layer?.cornerRadius = pillHeight / 2
+
+        let textField = NSTextField(labelWithString: "● \(label)")
+        textField.textColor = .white
+        textField.font = NSFont.systemFont(ofSize: 13, weight: .semibold)
+        textField.lineBreakMode = .byTruncatingTail
+        textField.frame = NSRect(x: 14, y: 8, width: pillWidth - 94, height: 18)
+        container.addSubview(textField)
+
+        let stopButton = NSButton(title: "Stop", target: self, action: #selector(stopPressed))
+        stopButton.bezelStyle = .rounded
+        stopButton.frame = NSRect(x: pillWidth - 74, y: 4, width: 64, height: 26)
+        container.addSubview(stopButton)
+
+        panel.contentView = container
+        panel.orderFrontRegardless()
+        recordingPill = panel
+        recordingPillLabel = textField
+    }
+
+    private func hideRecordingPill() {
+        recordingPill?.orderOut(nil)
+        recordingPill = nil
+        recordingPillLabel = nil
     }
 
     private func teardown() {
@@ -1267,10 +1519,19 @@ final class Indicator: NSObject {
         statusItem = nil
         for window in borders { window.orderOut(nil) }
         borders = []
+        hideRecordingPill()
     }
 
     @objc func stopPressed() {
-        emit(["event": "kill", "source": "menu"])
+        // Advance kill epoch and immediately halt native capture locally before
+        // notifying the host so no already-queued start can re-arm (H5 / M2 / M3).
+        let epoch = bumpKillEpoch()
+        inputRecorder.stop()
+        pointPicker.stopAll()
+        hideRecording()
+        DispatchQueue.global(qos: .userInitiated).async {
+            emit(["event": "kill", "source": "menu", "killEpoch": Int(truncatingIfNeeded: epoch)])
+        }
     }
 }
 
@@ -1286,7 +1547,15 @@ var killHotKey: EventHotKeyRef?
 func installKillHotkey() {
     var pressed = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
     let handlerStatus = InstallEventHandler(GetApplicationEventTarget(), { _, _, _ in
-        emit(["event": "kill", "source": "hotkey"])
+        // Advance kill epoch and immediately halt native capture locally before
+        // notifying the host so no already-queued start can re-arm (H5 / M2 / M3).
+        let epoch = bumpKillEpoch()
+        inputRecorder.stop()
+        pointPicker.stopAll()
+        indicator.hideRecording()
+        DispatchQueue.global(qos: .userInitiated).async {
+            emit(["event": "kill", "source": "hotkey", "killEpoch": Int(truncatingIfNeeded: epoch)])
+        }
         return noErr
     }, 1, &pressed, nil, nil)
     // 'VDKH': this helper's hot key signature.
@@ -1312,6 +1581,7 @@ func markCancelled(_ id: Int) {
     cancelLock.lock()
     cancelled.insert(id)
     cancelLock.unlock()
+    pointPicker.cancel(requestId: id)
 }
 
 func isCancelled(_ id: Int) -> Bool {
@@ -1333,7 +1603,7 @@ func onMain<T>(_ body: () throws -> T) throws -> T {
     return try DispatchQueue.main.sync(execute: body)
 }
 
-func handle(_ id: Int, _ method: String, _ params: [String: Any]) {
+func handle(_ id: Int, _ method: String, _ params: [String: Any], queuedKillEpoch: UInt64) {
     defer { appScope = nil }
     do {
         // The app scope holds for this request only (BOFF-18648).
@@ -1352,7 +1622,24 @@ func handle(_ id: Int, _ method: String, _ params: [String: Any]) {
             try click((params["target"] as? [String: Any]) ?? [:], button: (params["button"] as? String) ?? "left", count: (params["count"] as? Int) ?? 1)
             result = nil
         case "type":
-            try typeText((params["text"] as? String) ?? "", target: params["target"] as? [String: Any])
+            let expectedWindow: ExpectedWindowBinding?
+            if params.keys.contains("expectedWindow") {
+                guard let parsedBinding = parseExpectedWindowBinding(params["expectedWindow"]) else {
+                    throw HelperError(
+                        code: "UNEXPECTED_WINDOW",
+                        message: "malformed expectedWindow binding; refusing to type",
+                        detail: ["reason": "malformed_binding"]
+                    )
+                }
+                expectedWindow = parsedBinding
+            } else {
+                expectedWindow = nil
+            }
+            try typeText(
+                (params["text"] as? String) ?? "",
+                target: params["target"] as? [String: Any],
+                expectedWindow: expectedWindow
+            )
             result = nil
         case "key":
             try pressKeys((params["keys"] as? [String]) ?? [])
@@ -1371,7 +1658,8 @@ func handle(_ id: Int, _ method: String, _ params: [String: Any]) {
             if let state = params["state"] as? [String: Any], let name = state["stewardName"] as? String {
                 let since = (state["since"] as? String) ?? ""
                 let holderKind = state["holderKind"] as? String
-                try onMain { indicator.show(stewardName: name, since: since, holderKind: holderKind) }
+                let mode = state["mode"] as? String
+                try onMain { indicator.show(stewardName: name, since: since, holderKind: holderKind, mode: mode) }
             } else {
                 try onMain { indicator.hide() }
             }
@@ -1384,6 +1672,29 @@ func handle(_ id: Int, _ method: String, _ params: [String: Any]) {
             } else {
                 try onMain { indicator.hideViewing() }
             }
+            result = nil
+        case "recording":
+            if let state = params["state"] as? [String: Any] {
+                let recordingId = (state["recordingId"] as? String) ?? ""
+                let label = (state["label"] as? String) ?? "FluidGrids recording"
+                let since = (state["since"] as? String) ?? ""
+                let holderKind = (state["holderKind"] as? String) ?? "workflow"
+                try onMain {
+                    indicator.showRecording(
+                        recordingId: recordingId,
+                        label: label,
+                        since: since,
+                        holderKind: holderKind
+                    )
+                }
+            } else {
+                try onMain { indicator.hideRecording() }
+            }
+            result = nil
+        case "record_start":
+            result = try inputRecorder.start(expectedKillEpoch: queuedKillEpoch)
+        case "record_stop":
+            inputRecorder.stop()
             result = nil
         default:
             // Desk contract v3 (V3.swift).
@@ -1403,27 +1714,82 @@ func handle(_ id: Int, _ method: String, _ params: [String: Any]) {
     }
 }
 
+func teardownAndExit() -> Never {
+    // Run bounded main-thread teardown so shutdown/EOF never hangs indefinitely (M2).
+    let done = DispatchSemaphore(value: 0)
+    DispatchQueue.main.async {
+        inputRecorder.stop()
+        pointPicker.stopAll(allowDrain: false)
+        indicator.hideAll()
+        done.signal()
+    }
+    _ = done.wait(timeout: .now() + 0.5)
+    exit(0)
+}
+
 func readLoop(_ reader: LineReader) {
     while let line = reader.next() {
         guard let data = line.data(using: .utf8),
               let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let id = object["id"] as? Int,
               let method = object["method"] as? String else { continue }
-        let params = (object["params"] as? [String: Any]) ?? [:]
-        if method == "shutdown" { exit(0) }
+        let params: [String: Any]
+        if let rawParams = object["params"] {
+            guard let dict = rawParams as? [String: Any] else {
+                replyAsync(id, .failure(HelperError(code: "HELPER_FAILED", message: "request params must be an object")))
+                continue
+            }
+            params = dict
+        } else {
+            params = [:]
+        }
+        if method == "shutdown" { teardownAndExit() }
         if method == "cancel" {
             if let target = params["target"] as? Int { markCancelled(target) }
             continue
         }
+        if method == "pick_point" {
+            let queuedKillEpoch = currentKillEpoch()
+            if let rawEpoch = params["expectedKillEpoch"] {
+                guard let num = rawEpoch as? NSNumber,
+                      CFGetTypeID(num) != CFBooleanGetTypeID(),
+                      let expected = rawEpoch as? Int,
+                      expected >= 0,
+                      UInt64(expected) == queuedKillEpoch else {
+                    replyAsync(id, .failure(HelperError(code: "CANCELLED", message: "stopped by local kill switch")))
+                    continue
+                }
+            }
+            guard let rawTimeout = params["timeoutMs"] as? NSNumber,
+                  CFGetTypeID(rawTimeout) != CFBooleanGetTypeID(),
+                  let timeoutMs = params["timeoutMs"] as? Int,
+                  timeoutMs >= 1 && timeoutMs <= 119_000 else {
+                replyAsync(id, .failure(HelperError(code: "HELPER_FAILED", message: "pick_point requires integer timeoutMs in 1..119000")))
+                continue
+            }
+            let scope: Set<String>?
+            do {
+                scope = try parseScope(params)
+            } catch let error as HelperError {
+                replyAsync(id, .failure(error))
+                continue
+            } catch {
+                replyAsync(id, .failure(HelperError(code: "HELPER_FAILED", message: error.localizedDescription)))
+                continue
+            }
+            pointPicker.start(requestId: id, timeoutMs: timeoutMs, scope: scope, expectedKillEpoch: queuedKillEpoch)
+            continue
+        }
+        let queuedKillEpoch = currentKillEpoch()
         work.async {
             currentRequest = id
             // Cancelled while it waited its turn: never act on it late.
             if clearCancelled(id) { return }
-            handle(id, method, params)
+            handle(id, method, params, queuedKillEpoch: queuedKillEpoch)
         }
     }
     // The plugin closed the connection (or stdin): the agent is gone.
-    exit(0)
+    teardownAndExit()
 }
 
 // A write to a connection the plugin closed must end in exit(0), not SIGPIPE.
@@ -1436,9 +1802,10 @@ if let socketPath = argument("--socket") {
     }
     inputFd = fd
     outputFd = fd
-    // Protocol 2 (BOFF-18648): the helper holds a request's "appScope". The
-    // plugin refuses an older helper, which would ignore the scope.
-    emit(["hello": ["token": argument("--token") ?? "", "pid": Int(getpid()), "protocol": 2]])
+    // Protocol 3 (BOFF-19528): helper enforces atomic `expectedWindow`,
+    // generation-scoped `record_start`/`record_stop`, click-swallowing
+    // `pick_point`, and independent `recording` indicator.
+    emit(["hello": ["token": argument("--token") ?? "", "pid": Int(getpid()), "protocol": 3]])
 }
 
 let app = NSApplication.shared
