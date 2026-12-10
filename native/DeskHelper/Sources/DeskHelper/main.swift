@@ -494,11 +494,12 @@ func typeText(_ text: String, target: [String: Any]?, expectedWindow: ExpectedWi
         keyUpEvent?.keyboardSetUnicodeString(stringLength: chunk.count, unicodeString: chunk)
 
         if let expectedWindow, let pinnedExpected {
+            // Single consolidated verification: title read is the last AX call,
+            // followed immediately by non-blocking session, foreground PID,
+            // WindowServer topmost (layers >= 0), and scope checks before post.
             try requireExpectedWindow(expectedWindow, wait: 0, pinned: pinnedExpected)
             try requirePidInScope(pinnedExpected.pid)
             try requireSameFront(pinnedExpected.pid)
-            // Non-blocking final gate immediately before PID-directed delivery (H2 / M1 / M2).
-            try verifyLiveBeforePost(pinnedExpected)
         } else if isCancelled(currentRequest) {
             throw HelperError(code: "CANCELLED", message: "cancelled")
         }

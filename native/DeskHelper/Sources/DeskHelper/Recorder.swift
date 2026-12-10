@@ -217,37 +217,15 @@ private func isWindowTopmostForPid(windowID: CGWindowID, pid: pid_t) -> Bool {
     return false
 }
 
-/// Final gate immediately before `CGEvent.postToPid`: re-verifies cancellation,
-/// unlocked Aqua session, foreground PID, keyboard-focused AX window ID, and
-/// WindowServer topmost ordering across standard + floating panel layers (H2 / M1).
-func verifyLiveBeforePost(_ pinned: VerifiedExpectedWindow) throws {
-    try checkCancelled()
-    let sess = sessionState()
-    if !sess.present || !sess.onConsole || sess.locked {
-        throw HelperError(
-            code: "UNEXPECTED_WINDOW",
-            message: "screen is locked or session is not active; refusing to type",
-            detail: ["reason": sess.locked ? "locked" : (sess.present ? "not_on_console" : "no_session")]
-        )
-    }
-    guard let front = NSWorkspace.shared.frontmostApplication,
-          front.processIdentifier == pinned.pid,
-          let focusedWin = focusedWindowElement(of: front),
-          axWindowID(focusedWin) == pinned.windowID,
-          isWindowTopmostForPid(windowID: pinned.windowID, pid: pinned.pid)
-    else {
-        throw HelperError(
-            code: "UNEXPECTED_WINDOW",
-            message: "frontmost window changed immediately before typing; refusing to type",
-            detail: ["reason": "window_mismatch"]
-        )
-    }
-    try checkCancelled()
-}
-
 /// Atomically verify the live frontmost application, focused AX window
-/// (non-nil `CGWindowID` and exact title), WindowServer topmost ordering, and
-/// `CGSessionCopyCurrentDictionary` screen-lock state against `binding`.
+/// (non-nil `CGWindowID` and exact title), WindowServer topmost ordering across
+/// standard and floating-panel layers (`>= 0`), and `CGSessionCopyCurrentDictionary`
+/// screen-lock state against `binding`.
+///
+/// The required `windowTitle` AX read is always the FINAL blocking AX call;
+/// all subsequent checks before returning (cancellation, unlocked session,
+/// foreground PID, and WindowServer topmost window order) are non-blocking so
+/// no blocking IPC occurs between title verification and event delivery.
 @discardableResult
 func requireExpectedWindow(
     _ binding: ExpectedWindowBinding,
@@ -270,18 +248,16 @@ func requireExpectedWindow(
         let frontPid = effectiveFront?.processIdentifier ?? 0
         let focusedWin = effectiveFront.flatMap { focusedWindowElement(of: $0) }
         let currentWinID = focusedWin.flatMap { axWindowID($0) }
-        // Read windowTitle as the LAST AX read so no subsequent blocking AX
-        // lookup can leave a stale title accepted (M1).
+        // Read windowTitle as the VERY LAST blocking AX call (M1).
         let title: String? = (binding.windowTitle != nil)
             ? focusedWin.flatMap { stringAttribute($0, kAXTitleAttribute) }
             : nil
-        try checkCancelled()
 
-        // Non-blocking WindowServer & focused-window re-check after title read (H2 / M1).
+        // Strictly non-blocking post-AX checks: cancellation, session lock,
+        // foreground PID, and WindowServer topmost window across layers >= 0.
+        try checkCancelled()
         let liveSess = sessionState()
-        let liveFront = NSWorkspace.shared.frontmostApplication
-        let liveFrontPid = liveFront?.processIdentifier ?? 0
-        let liveFocusedWinID = liveFront.flatMap { focusedWindowElement(of: $0) }.flatMap { axWindowID($0) }
+        let liveFrontPid = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
 
         let verdict = verifyExpectedWindow(
             binding: binding,
@@ -298,10 +274,10 @@ func requireExpectedWindow(
            verdict.matches,
            frontPid > 0,
            liveFrontPid == frontPid,
-           liveFocusedWinID == currentWinID,
            isWindowTopmostForPid(windowID: currentWinID, pid: frontPid),
            (pinned == nil || (pinned!.pid == frontPid && pinned!.windowID == currentWinID))
         {
+            try checkCancelled()
             return VerifiedExpectedWindow(pid: frontPid, windowID: currentWinID)
         }
         if Date() >= deadline {

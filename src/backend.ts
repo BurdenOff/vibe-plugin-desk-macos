@@ -704,7 +704,8 @@ export class MacDeskBackend implements DeskBackend {
         return null;
       }
       const postPreflightEpoch = this.native.killEpoch?.() ?? null;
-      // If a local kill happened during permission preflight, abort without arming.
+      // If a local kill happened during permission preflight (including on the
+      // very first pick where preflightEpoch is 0), refuse without arming.
       if (
         preflightEpoch !== null &&
         postPreflightEpoch !== null &&
@@ -712,7 +713,10 @@ export class MacDeskBackend implements DeskBackend {
       ) {
         return null;
       }
-      const expectedKillEpoch = preflightEpoch ?? postPreflightEpoch;
+      if (this.native.killEpoch !== undefined && preflightEpoch === null) {
+        return null;
+      }
+      const expectedKillEpoch = preflightEpoch;
       const remainingMs = Math.floor(
         options.timeoutMs - (performance.now() - startedAt),
       );

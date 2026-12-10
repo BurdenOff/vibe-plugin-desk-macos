@@ -712,18 +712,37 @@ describe("helper bridge and backend pickPoint", () => {
     await backend.close();
   });
 
-  it("pickPoint carries expectedKillEpoch from permissions preflight so a racing local kill refuses arming", async () => {
+  it("first pickPoint refuses without arming when local Stop advances killEpoch during permission preflight", async () => {
+    const helper = makeScriptedHelper((req) => {
+      if (req.method === "permissions") {
+        // Local Stop already bumped killEpoch from 0 to 1 before async kill event arrived.
+        return ok(req.id, {
+          accessibility: true,
+          screenRecording: true,
+          killEpoch: 1,
+        });
+      }
+      return ok(req.id, { x: 10, y: 20, button: "left" });
+    });
+    const bridge = createHelperBridge(() => helper.proc);
+    const backend = new MacDeskBackend(bridge);
+    expect(await backend.pickPoint({ timeoutMs: 2_000 })).toBeNull();
+    expect(helper.written.some((w) => w.method === "pick_point")).toBe(false);
+    await backend.close();
+  });
+
+  it("pickPoint carries preflight expectedKillEpoch so a post-preflight local kill refuses arming", async () => {
     const helper = makeScriptedHelper((req) => {
       if (req.method === "permissions") {
         return ok(req.id, {
           accessibility: true,
           screenRecording: true,
-          killEpoch: 4,
+          killEpoch: 0,
         });
       }
       if (req.method === "pick_point") {
-        // Simulate helper rejecting because local kill bumped killEpoch to 5 before pick_point arrived.
-        if (req.params["expectedKillEpoch"] === 4) {
+        // Simulate helper rejecting because local kill bumped killEpoch to 1 before pick_point arrived.
+        if (req.params["expectedKillEpoch"] === 0) {
           return {
             id: req.id,
             ok: false,
@@ -741,7 +760,7 @@ describe("helper bridge and backend pickPoint", () => {
     const backend = new MacDeskBackend(bridge);
     expect(await backend.pickPoint({ timeoutMs: 2_000 })).toBeNull();
     const pickCall = helper.written.find((w) => w.method === "pick_point");
-    expect(pickCall?.params["expectedKillEpoch"]).toBe(4);
+    expect(pickCall?.params["expectedKillEpoch"]).toBe(0);
     await backend.close();
   });
 });

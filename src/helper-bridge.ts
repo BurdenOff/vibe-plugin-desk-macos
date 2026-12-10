@@ -266,7 +266,9 @@ export function createHelperBridge(
   let recordAcknowledged = false;
   let acknowledgedHelperGen: number | null = null;
   let activePickAbort: AbortController | null = null;
-  let lastKillEpoch: number | null = null;
+  // Every helper instance begins at killEpoch 0, giving pick preflight an
+  // immediate baseline even on the first pick before any permissions reply.
+  let lastKillEpoch = 0;
   const localKillListeners = new Set<() => void>();
 
   const observeKillEpoch = (value: unknown) => {
@@ -379,6 +381,7 @@ export function createHelperBridge(
     const child = spawn();
     proc = child;
     starts += 1;
+    lastKillEpoch = 0;
     replayIndicator = starts > 1 && indicator !== null;
     replayViewing = starts > 1 && viewing !== null;
     replayRecording = starts > 1 && recording !== null;
@@ -404,7 +407,7 @@ export function createHelperBridge(
       recordActive = false;
       recordAcknowledged = false;
       acknowledgedHelperGen = null;
-      lastKillEpoch = null;
+      lastKillEpoch = 0;
       recordListeners.clear();
       failAll(new MacNativeError("HELPER_FAILED", lastExit));
       if (closed) return;
@@ -816,7 +819,7 @@ export function createHelperBridge(
       recordActive = false;
       recordAcknowledged = false;
       acknowledgedHelperGen = null;
-      lastKillEpoch = null;
+      lastKillEpoch = 0;
       recordListeners.clear();
       localKillListeners.clear();
       recording = null;
