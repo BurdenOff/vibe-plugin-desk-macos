@@ -239,6 +239,12 @@ export interface MacNativeBridge {
    */
   pickPoint(options: DeskPickPointOptions): Promise<DeskPickPointResult | null>;
   /**
+   * Optional subscription invoked immediately when the local Stop control or
+   * kill-switch hotkey fires on the Mac, so in-flight preflight work (such as
+   * `pickPoint` permission checks) aborts immediately without arming a tap.
+   */
+  onLocalKill?(listener: () => void): () => void;
+  /**
    * One desk contract v3 call (P2-05m). Resolves with the helper's result,
    * unchecked: `v3.ts` reads it. Rejects with a {@link MacNativeError}.
    */

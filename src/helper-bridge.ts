@@ -266,6 +266,7 @@ export function createHelperBridge(
   let recordAcknowledged = false;
   let acknowledgedHelperGen: number | null = null;
   let activePickAbort: AbortController | null = null;
+  const localKillListeners = new Set<() => void>();
   // Helpers stopped on purpose to start a fresh one: their exit is no crash
   // and fails no call (the calls in flight belong to the new helper).
   const retired = new WeakSet<HelperProcess>();
@@ -328,7 +329,22 @@ export function createHelperBridge(
         return;
       }
       const event = parseEvent(msg);
-      if (event) options.onEvent?.(event);
+      if (event) {
+        if (event.event === "kill") {
+          if (activePickAbort) {
+            activePickAbort.abort();
+            activePickAbort = null;
+          }
+          for (const listener of [...localKillListeners]) {
+            try {
+              listener();
+            } catch {
+              // Never block kill propagation.
+            }
+          }
+        }
+        options.onEvent?.(event);
+      }
       return;
     }
     const p = pending.get(msg["id"]);
@@ -758,6 +774,13 @@ export function createHelperBridge(
         if (activePickAbort === controller) activePickAbort = null;
       }
     },
+    onLocalKill(listener: () => void) {
+      if (closed) return () => undefined;
+      localKillListeners.add(listener);
+      return () => {
+        localKillListeners.delete(listener);
+      };
+    },
     v3: (method: MacV3Method, params, options) => call(method, params, options),
     async close() {
       if (closed) return;
@@ -769,6 +792,7 @@ export function createHelperBridge(
       recordAcknowledged = false;
       acknowledgedHelperGen = null;
       recordListeners.clear();
+      localKillListeners.clear();
       recording = null;
       indicator = null;
       viewing = null;

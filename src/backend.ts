@@ -229,6 +229,8 @@ export class MacDeskBackend implements DeskBackend {
   private readonly now: () => number;
   private readonly recordUnsubscribes = new Set<() => void>();
   private pickGen = 0;
+  private activePickController: AbortController | null = null;
+  private readonly unsubLocalKill?: () => void;
 
   constructor(
     private readonly native: MacNativeBridge,
@@ -238,6 +240,15 @@ export class MacDeskBackend implements DeskBackend {
     this.appLabel = options.appLabel ?? "VibeControls Desk Helper";
     this.repromptAfterMs = options.repromptAfterMs ?? 120_000;
     this.now = options.now ?? Date.now;
+    this.unsubLocalKill = native.onLocalKill?.(() => {
+      // Invalidate any in-flight pickPoint immediately, including during
+      // permission preflight (M3).
+      this.pickGen += 1;
+      if (this.activePickController) {
+        this.activePickController.abort();
+        this.activePickController = null;
+      }
+    });
   }
 
   /** Permission state, from cache when fresh. */
@@ -652,9 +663,14 @@ export class MacDeskBackend implements DeskBackend {
       return null;
     }
     const gen = ++this.pickGen;
+    if (this.activePickController) {
+      this.activePickController.abort();
+      this.activePickController = null;
+    }
     // Monotonic deadline covering BOTH permission checks and native pick (M6).
     const startedAt = performance.now();
     const controller = new AbortController();
+    this.activePickController = controller;
     const onExternalAbort = () => controller.abort();
     options.signal?.addEventListener("abort", onExternalAbort, { once: true });
     let timedOut = false;
@@ -701,7 +717,8 @@ export class MacDeskBackend implements DeskBackend {
         raw === null ||
         timedOut ||
         controller.signal.aborted ||
-        this.pickGen !== gen
+        this.pickGen !== gen ||
+        performance.now() - startedAt > options.timeoutMs
       ) {
         return null;
       }
@@ -712,10 +729,19 @@ export class MacDeskBackend implements DeskBackend {
     } finally {
       clearTimeout(timer);
       options.signal?.removeEventListener("abort", onExternalAbort);
+      if (this.activePickController === controller) {
+        this.activePickController = null;
+      }
     }
   }
 
   close(): Promise<void> {
+    this.pickGen += 1;
+    if (this.activePickController) {
+      this.activePickController.abort();
+      this.activePickController = null;
+    }
+    this.unsubLocalKill?.();
     for (const unsub of [...this.recordUnsubscribes]) {
       unsub();
     }

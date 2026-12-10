@@ -141,8 +141,23 @@ func classifyFocusedFieldSecretAtCapture(frontPid: pid_t) -> String {
         || subroleStatus == .attributeUnsupported
         || subroleStatus == .noValue
 
-    // Confirm foreground process did not shift during the bounded AX lookup.
+    // Confirm foreground process AND focused AXUIElement identity did not shift
+    // during classification (DR10 / H1: prevents same-process plain->secure race).
     guard NSWorkspace.shared.frontmostApplication?.processIdentifier == frontPid else {
+        return "unknown"
+    }
+    var focusedAfterRaw: AnyObject?
+    let afterStatus = AXUIElementCopyAttributeValue(
+        appElement,
+        kAXFocusedUIElementAttribute as CFString,
+        &focusedAfterRaw
+    )
+    guard afterStatus == .success,
+          let afterRaw = focusedAfterRaw,
+          CFGetTypeID(afterRaw) == AXUIElementGetTypeID(),
+          CFEqual(element, afterRaw as! AXUIElement),
+          pidOf(afterRaw as! AXUIElement) == frontPid
+    else {
         return "unknown"
     }
     return classifyAxFieldSecret(
@@ -250,16 +265,16 @@ func requireExpectedWindow(
         let frontPid = effectiveFront?.processIdentifier ?? 0
         let focusedWin = effectiveFront.flatMap { focusedWindowElement(of: $0) }
         let currentWinID = focusedWin.flatMap { axWindowID($0) }
+        // Read windowTitle as the LAST AX read so no subsequent blocking AX
+        // lookup can leave a stale title accepted (M1).
         let title: String? = (binding.windowTitle != nil)
             ? focusedWin.flatMap { stringAttribute($0, kAXTitleAttribute) }
             : nil
         try checkCancelled()
 
-        // Re-verify non-blocking live session, front PID, and topmost WindowServer
-        // window ID after AX title lookup so a focus switch during AX IPC is caught (H2).
+        // Non-blocking WindowServer & session re-check immediately after title read (H2 / M1).
         let liveSess = sessionState()
         let liveFrontPid = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
-        let focusedAfterAxID = effectiveFront.flatMap { focusedWindowElement(of: $0) }.flatMap { axWindowID($0) }
 
         let verdict = verifyExpectedWindow(
             binding: binding,
@@ -276,7 +291,6 @@ func requireExpectedWindow(
            verdict.matches,
            frontPid > 0,
            liveFrontPid == frontPid,
-           focusedAfterAxID == currentWinID,
            isWindowTopmostForPid(windowID: currentWinID, pid: frontPid),
            (pinned == nil || (pinned!.pid == frontPid && pinned!.windowID == currentWinID))
         {
@@ -783,9 +797,9 @@ final class PointPicker: @unchecked Sendable {
         }
     }
 
-    func stopAll() {
+    func stopAll(allowDrain: Bool = true) {
         _ = try? onMain {
-            self.completeAndTeardown(result: nil, suppressReply: true, fromCallback: false, allowDrain: false)
+            self.completeAndTeardown(result: nil, suppressReply: true, fromCallback: false, allowDrain: allowDrain)
         }
     }
 
@@ -904,11 +918,16 @@ final class PointPicker: @unchecked Sendable {
         }
 
         // Already swallowed mouseDown: ALWAYS swallow its matching mouseUp even
-        // if cancellation arrived simultaneously (M1 / M5).
+        // if cancellation arrived simultaneously, and let Escape cancel while
+        // preserving the bounded release drain (M1 / M5 / Low #2).
         if let captured = pendingResult {
             if matchesPendingRelease(type: type, event: event) {
                 let cancelled = isCancelled(reqId)
                 completeAndTeardown(result: cancelled ? nil : captured, suppressReply: cancelled, fromCallback: true, allowDrain: false)
+                return nil
+            }
+            if type == .keyDown && event.getIntegerValueField(.keyboardEventKeycode) == Int64(kVK_Escape) {
+                completeAndTeardown(result: nil, suppressReply: false, fromCallback: true, allowDrain: true)
                 return nil
             }
             if isCancelled(reqId) {

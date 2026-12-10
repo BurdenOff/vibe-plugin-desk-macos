@@ -683,6 +683,34 @@ describe("helper bridge and backend pickPoint", () => {
     expect(elapsed).toBeLessThan(200);
     expect(native.calls.some((c) => c.method === "pick_point")).toBe(false);
   });
+
+  it("local Stop event aborts a pickPoint still awaiting permissions before pick_point is sent", async () => {
+    let permReqId: number | null = null;
+    const helper = makeScriptedHelper((req) => {
+      if (req.method === "permissions") {
+        permReqId = req.id;
+        return undefined; // Hold permissions response until after local kill.
+      }
+      return ok(req.id, null);
+    });
+    const bridge = createHelperBridge(() => helper.proc);
+    const backend = new MacDeskBackend(bridge);
+    const pendingPick = backend.pickPoint({ timeoutMs: 5_000 });
+    await Bun.sleep(2);
+    expect(permReqId).not.toBeNull();
+    // Simulate pressing local Stop / Ctrl-Opt-Cmd-K on the Mac.
+    helper.push(JSON.stringify({ event: "kill", source: "menu" }));
+    await Bun.sleep(2);
+    // Even if permissions answers right after, pick_point must never arm.
+    helper.push(
+      JSON.stringify(
+        ok(permReqId!, { accessibility: true, screenRecording: true }),
+      ),
+    );
+    expect(await pendingPick).toBeNull();
+    expect(helper.written.some((w) => w.method === "pick_point")).toBe(false);
+    await backend.close();
+  });
 });
 
 describe("recording indicator (showRecording and showIndicator mode)", () => {

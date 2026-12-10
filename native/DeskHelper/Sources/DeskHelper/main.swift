@@ -460,6 +460,19 @@ func typeText(_ text: String, target: [String: Any]?, expectedWindow: ExpectedWi
     let pinnedExpected: VerifiedExpectedWindow? = try expectedWindow.map {
         try requireExpectedWindow($0, wait: target != nil ? scopeFocusWait : 0)
     }
+    // When both appScope and expectedWindow are active, require the pinned
+    // delivery PID to match the allowlisted foreground PID (M2).
+    if let pinnedExpected {
+        try requirePidInScope(pinnedExpected.pid)
+        if typingPid != 0 && pinnedExpected.pid != typingPid {
+            throw HelperError(
+                code: "UNEXPECTED_WINDOW",
+                message: "pinned window process does not match scoped foreground process; refusing to type",
+                detail: ["reason": "window_mismatch"]
+            )
+        }
+    }
+    let effectiveScopePid = pinnedExpected?.pid ?? typingPid
     // CGEvent carries at most 20 UTF-16 units per event; use smaller chunks under
     // expectedWindow or appScope so focus drift / cancellation is caught quickly.
     let step = expectedWindow != nil ? 8 : (appScope != nil ? scopedTypeChunk : 20)
@@ -467,21 +480,27 @@ func typeText(_ text: String, target: [String: Any]?, expectedWindow: ExpectedWi
     var index = 0
     while index < units.count {
         if isCancelled(currentRequest) { throw HelperError(code: "CANCELLED", message: "cancelled") }
-        try requireSameFront(typingPid)
+        try requireSameFront(effectiveScopePid)
+        let chunk = Array(units[index..<min(index + step, units.count)])
+        // Prepare both CGEvent objects BEFORE the final verification gate so
+        // zero allocations occur between the final check and delivery (M1).
+        let keyDownEvent = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: true)
+        keyDownEvent?.keyboardSetUnicodeString(stringLength: chunk.count, unicodeString: chunk)
+        let keyUpEvent = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: false)
+        keyUpEvent?.keyboardSetUnicodeString(stringLength: chunk.count, unicodeString: chunk)
+
         if let expectedWindow, let pinnedExpected {
             try requireExpectedWindow(expectedWindow, wait: 0, pinned: pinnedExpected)
-            // Non-blocking final gate immediately before PID-directed delivery (H2).
+            try requirePidInScope(pinnedExpected.pid)
+            try requireSameFront(pinnedExpected.pid)
+            // Non-blocking final gate immediately before PID-directed delivery (H2 / M1 / M2).
             try verifyLiveBeforePost(pinnedExpected)
         } else if isCancelled(currentRequest) {
             throw HelperError(code: "CANCELLED", message: "cancelled")
         }
-        let chunk = Array(units[index..<min(index + step, units.count)])
         let targetDeliveryPid = pinnedExpected?.pid
-        for keyDown in [true, false] {
-            let event = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: keyDown)
-            event?.keyboardSetUnicodeString(stringLength: chunk.count, unicodeString: chunk)
-            post(event, pid: targetDeliveryPid)
-        }
+        post(keyDownEvent, pid: targetDeliveryPid)
+        post(keyUpEvent, pid: targetDeliveryPid)
         index += step
     }
 }
@@ -1695,7 +1714,7 @@ func teardownAndExit() -> Never {
     let done = DispatchSemaphore(value: 0)
     DispatchQueue.main.async {
         inputRecorder.stop()
-        pointPicker.stopAll()
+        pointPicker.stopAll(allowDrain: false)
         indicator.hideAll()
         done.signal()
     }
