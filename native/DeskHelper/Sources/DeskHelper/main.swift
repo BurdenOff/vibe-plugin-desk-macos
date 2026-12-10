@@ -174,7 +174,11 @@ func reply(_ id: Int, _ result: Result<Any?, HelperError>) {
 // MARK: - Permissions
 
 func permissionState() -> [String: Any] {
-    ["accessibility": AXIsProcessTrusted(), "screenRecording": CGPreflightScreenCaptureAccess()]
+    [
+        "accessibility": AXIsProcessTrusted(),
+        "screenRecording": CGPreflightScreenCaptureAccess(),
+        "killEpoch": Int(truncatingIfNeeded: currentKillEpoch()),
+    ]
 }
 
 /// Ask macOS for the missing permissions. macOS shows its own alert only the
@@ -1520,12 +1524,12 @@ final class Indicator: NSObject {
     @objc func stopPressed() {
         // Advance kill epoch and immediately halt native capture locally before
         // notifying the host so no already-queued start can re-arm (H5 / M2 / M3).
-        bumpKillEpoch()
+        let epoch = bumpKillEpoch()
         inputRecorder.stop()
         pointPicker.stopAll()
         hideRecording()
         DispatchQueue.global(qos: .userInitiated).async {
-            emit(["event": "kill", "source": "menu"])
+            emit(["event": "kill", "source": "menu", "killEpoch": Int(truncatingIfNeeded: epoch)])
         }
     }
 }
@@ -1544,12 +1548,12 @@ func installKillHotkey() {
     let handlerStatus = InstallEventHandler(GetApplicationEventTarget(), { _, _, _ in
         // Advance kill epoch and immediately halt native capture locally before
         // notifying the host so no already-queued start can re-arm (H5 / M2 / M3).
-        bumpKillEpoch()
+        let epoch = bumpKillEpoch()
         inputRecorder.stop()
         pointPicker.stopAll()
         indicator.hideRecording()
         DispatchQueue.global(qos: .userInitiated).async {
-            emit(["event": "kill", "source": "hotkey"])
+            emit(["event": "kill", "source": "hotkey", "killEpoch": Int(truncatingIfNeeded: epoch)])
         }
         return noErr
     }, 1, &pressed, nil, nil)
@@ -1745,6 +1749,16 @@ func readLoop(_ reader: LineReader) {
         }
         if method == "pick_point" {
             let queuedKillEpoch = currentKillEpoch()
+            if let rawEpoch = params["expectedKillEpoch"] {
+                guard let num = rawEpoch as? NSNumber,
+                      CFGetTypeID(num) != CFBooleanGetTypeID(),
+                      let expected = rawEpoch as? Int,
+                      expected >= 0,
+                      UInt64(expected) == queuedKillEpoch else {
+                    replyAsync(id, .failure(HelperError(code: "CANCELLED", message: "stopped by local kill switch")))
+                    continue
+                }
+            }
             guard let rawTimeout = params["timeoutMs"] as? NSNumber,
                   CFGetTypeID(rawTimeout) != CFBooleanGetTypeID(),
                   let timeoutMs = params["timeoutMs"] as? Int,

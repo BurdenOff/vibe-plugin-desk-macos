@@ -171,6 +171,14 @@ export interface TypeCallOptions extends CallOptions {
   expectedWindow?: DeskWindowBinding;
 }
 
+export interface MacPickPointOptions extends DeskPickPointOptions {
+  /**
+   * Optional helper kill epoch snapshotted at pick preflight start so a local
+   * Stop/hotkey fired before `pick_point` reaches the helper prevents arming.
+   */
+  expectedKillEpoch?: number;
+}
+
 export interface RequestPermissionsOptions extends CallOptions {
   /**
    * Also open System Settings at the pane of the first missing permission.
@@ -237,7 +245,9 @@ export interface MacNativeBridge {
    * BOFF-19528), returning validated screen coordinates or `null` on cancel,
    * Escape, abort, or timeout.
    */
-  pickPoint(options: DeskPickPointOptions): Promise<DeskPickPointResult | null>;
+  pickPoint(options: MacPickPointOptions): Promise<DeskPickPointResult | null>;
+  /** Most recent helper kill epoch observed from permissions/kill messages, if supported. */
+  killEpoch?(): number | null;
   /**
    * Optional subscription invoked immediately when the local Stop control or
    * kill-switch hotkey fires on the Mac, so in-flight preflight work (such as

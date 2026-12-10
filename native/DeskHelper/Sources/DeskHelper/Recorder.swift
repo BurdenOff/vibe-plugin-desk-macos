@@ -197,7 +197,9 @@ struct VerifiedExpectedWindow: Equatable {
 }
 
 /// Non-blocking WindowServer check that `windowID` is currently the topmost
-/// visible standard-layer window owned by `pid` (H2).
+/// visible window owned by `pid` across standard AND floating-panel layers
+/// (`layer >= 0`), so a same-process floating panel taking focus cannot slip
+/// past the gate (H2 / M1).
 private func isWindowTopmostForPid(windowID: CGWindowID, pid: pid_t) -> Bool {
     guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
         return false
@@ -206,7 +208,7 @@ private func isWindowTopmostForPid(windowID: CGWindowID, pid: pid_t) -> Bool {
         guard let ownerPid = (info[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value,
               ownerPid == pid,
               let layer = (info[kCGWindowLayer as String] as? NSNumber)?.intValue,
-              layer == 0,
+              layer >= 0,
               let winNum = (info[kCGWindowNumber as String] as? NSNumber)?.uint32Value
         else { continue }
         if let alpha = (info[kCGWindowAlpha as String] as? NSNumber)?.doubleValue, alpha <= 0 { continue }
@@ -215,9 +217,9 @@ private func isWindowTopmostForPid(windowID: CGWindowID, pid: pid_t) -> Bool {
     return false
 }
 
-/// Non-blocking final gate immediately before `CGEvent.postToPid`: re-verifies
-/// cancellation, unlocked Aqua session, foreground PID, and WindowServer
-/// topmost window ID without performing blocking app AX IPC (H2).
+/// Final gate immediately before `CGEvent.postToPid`: re-verifies cancellation,
+/// unlocked Aqua session, foreground PID, keyboard-focused AX window ID, and
+/// WindowServer topmost ordering across standard + floating panel layers (H2 / M1).
 func verifyLiveBeforePost(_ pinned: VerifiedExpectedWindow) throws {
     try checkCancelled()
     let sess = sessionState()
@@ -228,7 +230,10 @@ func verifyLiveBeforePost(_ pinned: VerifiedExpectedWindow) throws {
             detail: ["reason": sess.locked ? "locked" : (sess.present ? "not_on_console" : "no_session")]
         )
     }
-    guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pinned.pid,
+    guard let front = NSWorkspace.shared.frontmostApplication,
+          front.processIdentifier == pinned.pid,
+          let focusedWin = focusedWindowElement(of: front),
+          axWindowID(focusedWin) == pinned.windowID,
           isWindowTopmostForPid(windowID: pinned.windowID, pid: pinned.pid)
     else {
         throw HelperError(
@@ -272,9 +277,11 @@ func requireExpectedWindow(
             : nil
         try checkCancelled()
 
-        // Non-blocking WindowServer & session re-check immediately after title read (H2 / M1).
+        // Non-blocking WindowServer & focused-window re-check after title read (H2 / M1).
         let liveSess = sessionState()
-        let liveFrontPid = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
+        let liveFront = NSWorkspace.shared.frontmostApplication
+        let liveFrontPid = liveFront?.processIdentifier ?? 0
+        let liveFocusedWinID = liveFront.flatMap { focusedWindowElement(of: $0) }.flatMap { axWindowID($0) }
 
         let verdict = verifyExpectedWindow(
             binding: binding,
@@ -291,6 +298,7 @@ func requireExpectedWindow(
            verdict.matches,
            frontPid > 0,
            liveFrontPid == frontPid,
+           liveFocusedWinID == currentWinID,
            isWindowTopmostForPid(windowID: currentWinID, pid: frontPid),
            (pinned == nil || (pinned!.pid == frontPid && pinned!.windowID == currentWinID))
         {

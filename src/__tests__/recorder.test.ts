@@ -711,6 +711,39 @@ describe("helper bridge and backend pickPoint", () => {
     expect(helper.written.some((w) => w.method === "pick_point")).toBe(false);
     await backend.close();
   });
+
+  it("pickPoint carries expectedKillEpoch from permissions preflight so a racing local kill refuses arming", async () => {
+    const helper = makeScriptedHelper((req) => {
+      if (req.method === "permissions") {
+        return ok(req.id, {
+          accessibility: true,
+          screenRecording: true,
+          killEpoch: 4,
+        });
+      }
+      if (req.method === "pick_point") {
+        // Simulate helper rejecting because local kill bumped killEpoch to 5 before pick_point arrived.
+        if (req.params["expectedKillEpoch"] === 4) {
+          return {
+            id: req.id,
+            ok: false,
+            error: {
+              code: "CANCELLED",
+              message: "stopped by local kill switch",
+            },
+          };
+        }
+        return ok(req.id, { x: 10, y: 20, button: "left" });
+      }
+      return ok(req.id, null);
+    });
+    const bridge = createHelperBridge(() => helper.proc);
+    const backend = new MacDeskBackend(bridge);
+    expect(await backend.pickPoint({ timeoutMs: 2_000 })).toBeNull();
+    const pickCall = helper.written.find((w) => w.method === "pick_point");
+    expect(pickCall?.params["expectedKillEpoch"]).toBe(4);
+    await backend.close();
+  });
 });
 
 describe("recording indicator (showRecording and showIndicator mode)", () => {

@@ -13,7 +13,6 @@
  */
 import {
   DESK_V3_LIMITS,
-  type DeskPickPointOptions,
   type DeskPickPointResult,
   type DeskProviderRecordInput,
   parseDeskPickPointResult,
@@ -32,6 +31,7 @@ import {
   type MacNativeErrorCode,
   type MacPermission,
   type MacPermissions,
+  type MacPickPointOptions,
   type MacRecordingState,
   type MacSnapshot,
   type MacTarget,
@@ -266,7 +266,19 @@ export function createHelperBridge(
   let recordAcknowledged = false;
   let acknowledgedHelperGen: number | null = null;
   let activePickAbort: AbortController | null = null;
+  let lastKillEpoch: number | null = null;
   const localKillListeners = new Set<() => void>();
+
+  const observeKillEpoch = (value: unknown) => {
+    if (
+      isRecord(value) &&
+      typeof value["killEpoch"] === "number" &&
+      Number.isSafeInteger(value["killEpoch"]) &&
+      value["killEpoch"] >= 0
+    ) {
+      lastKillEpoch = value["killEpoch"];
+    }
+  };
   // Helpers stopped on purpose to start a fresh one: their exit is no crash
   // and fails no call (the calls in flight belong to the new helper).
   const retired = new WeakSet<HelperProcess>();
@@ -331,6 +343,7 @@ export function createHelperBridge(
       const event = parseEvent(msg);
       if (event) {
         if (event.event === "kill") {
+          observeKillEpoch(msg);
           if (activePickAbort) {
             activePickAbort.abort();
             activePickAbort = null;
@@ -391,6 +404,7 @@ export function createHelperBridge(
       recordActive = false;
       recordAcknowledged = false;
       acknowledgedHelperGen = null;
+      lastKillEpoch = null;
       recordListeners.clear();
       failAll(new MacNativeError("HELPER_FAILED", lastExit));
       if (closed) return;
@@ -511,17 +525,20 @@ export function createHelperBridge(
 
   return {
     async permissions(options) {
-      return parsePermissions(await call("permissions", {}, options));
+      const raw = await call("permissions", {}, options);
+      observeKillEpoch(raw);
+      return parsePermissions(raw);
     },
     async requestPermissions(missing: readonly MacPermission[], options) {
-      const ask = async (openSettings: boolean) =>
-        parsePermissions(
-          await call(
-            "requestPermissions",
-            { permissions: [...missing], openSettings },
-            options,
-          ),
+      const ask = async (openSettings: boolean) => {
+        const raw = await call(
+          "requestPermissions",
+          { permissions: [...missing], openSettings },
+          options,
         );
+        observeKillEpoch(raw);
+        return parsePermissions(raw);
+      };
       const state = await ask(options?.openSettings === true);
       if (options?.openSettings !== true || missing.every((p) => state[p]))
         return state;
@@ -732,7 +749,7 @@ export function createHelperBridge(
       };
     },
     async pickPoint(
-      pickOptions: DeskPickPointOptions,
+      pickOptions: MacPickPointOptions,
     ): Promise<DeskPickPointResult | null> {
       if (
         closed ||
@@ -760,7 +777,12 @@ export function createHelperBridge(
       try {
         const raw = await call(
           "pick_point",
-          { timeoutMs: Math.ceil(pickOptions.timeoutMs) },
+          {
+            timeoutMs: Math.ceil(pickOptions.timeoutMs),
+            ...(pickOptions.expectedKillEpoch !== undefined
+              ? { expectedKillEpoch: pickOptions.expectedKillEpoch }
+              : {}),
+          },
           { signal: controller.signal },
         );
         if (raw === null || raw === undefined) return null;
@@ -773,6 +795,9 @@ export function createHelperBridge(
         pickOptions.signal?.removeEventListener("abort", onExternalAbort);
         if (activePickAbort === controller) activePickAbort = null;
       }
+    },
+    killEpoch() {
+      return lastKillEpoch;
     },
     onLocalKill(listener: () => void) {
       if (closed) return () => undefined;
@@ -791,6 +816,7 @@ export function createHelperBridge(
       recordActive = false;
       recordAcknowledged = false;
       acknowledgedHelperGen = null;
+      lastKillEpoch = null;
       recordListeners.clear();
       localKillListeners.clear();
       recording = null;

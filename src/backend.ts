@@ -663,6 +663,7 @@ export class MacDeskBackend implements DeskBackend {
       return null;
     }
     const gen = ++this.pickGen;
+    const preflightEpoch = this.native.killEpoch?.() ?? null;
     if (this.activePickController) {
       this.activePickController.abort();
       this.activePickController = null;
@@ -702,6 +703,16 @@ export class MacDeskBackend implements DeskBackend {
         );
         return null;
       }
+      const postPreflightEpoch = this.native.killEpoch?.() ?? null;
+      // If a local kill happened during permission preflight, abort without arming.
+      if (
+        preflightEpoch !== null &&
+        postPreflightEpoch !== null &&
+        postPreflightEpoch !== preflightEpoch
+      ) {
+        return null;
+      }
+      const expectedKillEpoch = preflightEpoch ?? postPreflightEpoch;
       const remainingMs = Math.floor(
         options.timeoutMs - (performance.now() - startedAt),
       );
@@ -710,6 +721,7 @@ export class MacDeskBackend implements DeskBackend {
         this.native.pickPoint({
           timeoutMs: remainingMs,
           signal: controller.signal,
+          ...(expectedKillEpoch !== null ? { expectedKillEpoch } : {}),
         }),
         timeoutPromise,
       ]);
