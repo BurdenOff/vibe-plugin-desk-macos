@@ -89,6 +89,66 @@ public let sensitiveTextInputRoles: Set<String> = [
     "AXIncrementor",
 ]
 
+/// Result of inspecting an optional descriptive label attribute on a text input
+/// control during screenshot sensitive-field masking.
+public enum OptionalLabelReadResult: Equatable {
+    /// Attribute read succeeded with a string value.
+    case value(String)
+    /// Attribute is provably absent (`.attributeUnsupported`, `.noValue`, or
+    /// `.failure` when `AXAttributeNames` succeeds and omits the attribute).
+    case absent
+    /// Attribute returned `kAXErrorFailure` (`-25200`) while advertised (or while
+    /// `AXAttributeNames` could not prove absence). The caller must fail closed
+    /// by masking the element's frame (or the enclosing window frame if the
+    /// element has no readable frame) rather than assuming it is non-sensitive.
+    case unreadableMaskElement
+}
+
+/// Optional descriptive label attributes inspected on text inputs to detect
+/// password/token/OTP fields. Structural attributes (`AXWindows`, `AXRole`,
+/// `AXSubrole`, `AXChildren`, `AXPosition`, `AXSize`, `AXTitleUIElement`,
+/// `AXValue`) are never in this set and always fail closed by discarding the
+/// screenshot on any AX error.
+public let optionalLabelAxAttributes: Set<String> = [
+    "AXTitle",
+    "AXDescription",
+    "AXPlaceholderValue",
+    "AXIdentifier",
+    "AXHelp",
+]
+
+/// Classify a non-success `AXError` raw status code on an optional descriptive
+/// label read.
+///
+/// - `-25205` (`kAXErrorAttributeUnsupported`) and `-25212` (`kAXErrorNoValue`)
+///   always return `.absent`.
+/// - `-25200` (`kAXErrorFailure`) on an attribute in `optionalLabelAxAttributes`:
+///   - returns `.absent` ONLY when `advertisedAttributes` was read cleanly and
+///     does NOT contain `attribute` (proving the control does not expose it);
+///   - otherwise returns `.unreadableMaskElement`, instructing the walker to
+///     fail closed by masking that element's frame (never leaving a potentially
+///     sensitive field unmasked).
+/// - All other AX errors (`-25204` cannotComplete, `-25208` notImplemented,
+///   `-25211` apiDisabled, `-25202` invalidUIElement, etc.) and all structural
+///   attributes return `nil`, causing the walker to throw
+///   `MaskingError.incompleteInspection` and discard the entire screenshot.
+public func classifyOptionalLabelAxError(
+    _ rawError: Int32,
+    attribute: String,
+    advertisedAttributes: Set<String>?
+) -> OptionalLabelReadResult? {
+    if rawError == -25205 || rawError == -25212 {
+        return .absent
+    }
+    if rawError == -25200 && optionalLabelAxAttributes.contains(attribute) {
+        if let advertised = advertisedAttributes, !advertised.contains(attribute) {
+            return .absent
+        }
+        return .unreadableMaskElement
+    }
+    return nil
+}
+
 /// Matches fields labelled as holding passwords, tokens, keys, codes or card
 /// numbers (same vocabulary as `vibe-plugin-desk-windows`, plus camelCase and
 /// whitespace variants like `PINCode`, `pinCode`, `Pass Code`).

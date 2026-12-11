@@ -455,4 +455,48 @@ final class ScreenshotMaskingTests: XCTestCase {
         // Uncovered region (40, 40) stays intact.
         XCTAssertGreaterThan(pixelRGB(in: masked, x: 40, y: 40).1, 200)
     }
+
+    func testOptionalLabelAxErrorPolicy() {
+        // Unsupported (-25205) and noValue (-25212) are absent for any attribute.
+        for attr in ["AXDescription", "AXTitle", "AXRole", "AXChildren"] {
+            XCTAssertEqual(
+                classifyOptionalLabelAxError(-25205, attribute: attr, advertisedAttributes: nil),
+                .absent
+            )
+            XCTAssertEqual(
+                classifyOptionalLabelAxError(-25212, attribute: attr, advertisedAttributes: nil),
+                .absent
+            )
+        }
+        // kAXErrorFailure (-25200) on an optional label attribute is `.absent`
+        // ONLY when `AXAttributeNames` proves the element does not advertise it.
+        for attr in ["AXTitle", "AXDescription", "AXPlaceholderValue", "AXIdentifier", "AXHelp"] {
+            XCTAssertEqual(
+                classifyOptionalLabelAxError(-25200, attribute: attr, advertisedAttributes: ["AXRole", "AXValue"]),
+                .absent
+            )
+            // When advertised (or attribute names unreadable), fail closed by
+            // masking the affected element rather than assuming non-sensitive.
+            XCTAssertEqual(
+                classifyOptionalLabelAxError(-25200, attribute: attr, advertisedAttributes: ["AXRole", attr]),
+                .unreadableMaskElement
+            )
+            XCTAssertEqual(
+                classifyOptionalLabelAxError(-25200, attribute: attr, advertisedAttributes: nil),
+                .unreadableMaskElement
+            )
+        }
+        // Structural attributes must still return nil (discard whole screenshot) on -25200.
+        for attr in ["AXRole", "AXSubrole", "AXWindows", "AXChildren", "AXPosition", "AXSize", "AXTitleUIElement", "AXValue"] {
+            XCTAssertNil(
+                classifyOptionalLabelAxError(-25200, attribute: attr, advertisedAttributes: [])
+            )
+        }
+        // Systemic AX errors must still return nil (discard whole screenshot) even for optional label reads.
+        for err: Int32 in [-25204, -25208, -25211, -25202, -25201] {
+            XCTAssertNil(
+                classifyOptionalLabelAxError(err, attribute: "AXDescription", advertisedAttributes: [])
+            )
+        }
+    }
 }
