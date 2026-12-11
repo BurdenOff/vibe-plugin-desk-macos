@@ -691,6 +691,67 @@ private struct LiveSensitiveFieldInspector: SensitiveFieldInspector {
         return str
     }
 
+    private func advertisedAttributeNames(_ element: AXUIElement) throws -> Set<String>? {
+        try checkBudget()
+        let remaining = max(0.05, deadline.timeIntervalSinceNow)
+        AXUIElementSetMessagingTimeout(element, Float(min(1.0, remaining)))
+        var names: CFArray?
+        let err = AXUIElementCopyAttributeNames(element, &names)
+        guard err == .success, let list = names as? [String] else {
+            return nil
+        }
+        return Set(list)
+    }
+
+    /// Strict reader for optional descriptive label attributes (`AXTitle`,
+    /// `AXDescription`, `AXPlaceholderValue`, `AXIdentifier`, `AXHelp`).
+    /// On `kAXErrorFailure` (`-25200`), checks `AXUIElementCopyAttributeNames`
+    /// to verify whether the attribute is even advertised; if advertised (or
+    /// inconclusive), returns `.unreadableMaskElement` so the caller fails
+    /// closed by masking the element's frame instead of exposing a potentially
+    /// sensitive control unmasked or discarding the entire screenshot.
+    private func strictOptionalLabelString(
+        _ element: AXUIElement,
+        _ name: String,
+        pid: pid_t,
+        advertisedCache: inout Set<String>??
+    ) throws -> OptionalLabelReadResult {
+        try checkBudget()
+        let remaining = max(0.05, deadline.timeIntervalSinceNow)
+        AXUIElementSetMessagingTimeout(element, Float(min(1.0, remaining)))
+        var value: AnyObject?
+        let err = AXUIElementCopyAttributeValue(element, name as CFString, &value)
+        if err == .success {
+            guard let value else { return .absent }
+            guard let str = value as? String else {
+                throw MaskingError.incompleteInspection("malformed string for \(name) in pid \(pid)")
+            }
+            return .value(str)
+        }
+        let advertised: Set<String>?
+        if err == .failure && optionalLabelAxAttributes.contains(name) {
+            if let cached = advertisedCache {
+                advertised = cached
+            } else {
+                let fetched = try advertisedAttributeNames(element)
+                advertisedCache = .some(fetched)
+                advertised = fetched
+            }
+        } else {
+            advertised = nil
+        }
+        if let classified = classifyOptionalLabelAxError(
+            err.rawValue,
+            attribute: name,
+            advertisedAttributes: advertised
+        ) {
+            return classified
+        }
+        throw MaskingError.incompleteInspection(
+            "Accessibility read of \(name) failed for pid \(pid) (AXError \(err.rawValue))"
+        )
+    }
+
     private func strictFrame(_ element: AXUIElement, pid: pid_t) throws -> CGRect? {
         guard let posVal = try strictAttribute(element, kAXPositionAttribute, pid: pid),
               let sizeVal = try strictAttribute(element, kAXSizeAttribute, pid: pid) else {
@@ -847,14 +908,25 @@ private struct LiveSensitiveFieldInspector: SensitiveFieldInspector {
             return false
         }
         var labels: [String?] = []
+        var forceMaskElement = false
         if let role, sensitiveTextInputRoles.contains(role) {
-            labels = [
-                try strictString(element, kAXTitleAttribute, pid: pid),
-                try strictString(element, kAXDescriptionAttribute, pid: pid),
-                try strictString(element, "AXPlaceholderValue", pid: pid),
-                try strictString(element, "AXIdentifier", pid: pid),
-                try strictString(element, kAXHelpAttribute, pid: pid),
-            ]
+            var elementAttrs: Set<String>?? = nil
+            for attr in [
+                kAXTitleAttribute,
+                kAXDescriptionAttribute,
+                "AXPlaceholderValue",
+                "AXIdentifier",
+                kAXHelpAttribute,
+            ] {
+                switch try strictOptionalLabelString(element, attr, pid: pid, advertisedCache: &elementAttrs) {
+                case .value(let s):
+                    labels.append(s)
+                case .absent:
+                    break
+                case .unreadableMaskElement:
+                    forceMaskElement = true
+                }
+            }
             // Also inspect a linked label element exposed via AXTitleUIElement;
             // fail closed if the attribute is present with an unexpected type.
             if let titleElRaw = try strictAttribute(element, kAXTitleUIElementAttribute, pid: pid) {
@@ -871,11 +943,20 @@ private struct LiveSensitiveFieldInspector: SensitiveFieldInspector {
                         throw MaskingError.incompleteInspection("unreadable AXTitleUIElement AXValue for pid \(pid)")
                     }
                 }
-                labels.append(try strictString(titleEl, kAXTitleAttribute, pid: pid))
-                labels.append(try strictString(titleEl, kAXDescriptionAttribute, pid: pid))
+                var titleElAttrs: Set<String>?? = nil
+                for attr in [kAXTitleAttribute, kAXDescriptionAttribute] {
+                    switch try strictOptionalLabelString(titleEl, attr, pid: pid, advertisedCache: &titleElAttrs) {
+                    case .value(let s):
+                        labels.append(s)
+                    case .absent:
+                        break
+                    case .unreadableMaskElement:
+                        forceMaskElement = true
+                    }
+                }
             }
         }
-        if isSensitiveField(role: role, subrole: subrole, labels: labels) {
+        if forceMaskElement || isSensitiveField(role: role, subrole: subrole, labels: labels) {
             if let rect = try strictFrame(element, pid: pid), rect.width > 0, rect.height > 0 {
                 rects.append(rect)
             } else if let windowFrame, windowFrame.width > 0, windowFrame.height > 0 {
