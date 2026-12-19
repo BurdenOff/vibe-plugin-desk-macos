@@ -1,5 +1,5 @@
-# vendored from algoshred/ci-workflows@cfa7916d0749dd04404ca84c1941e57fa7a28b5f # v2026.1203.1
-# source: templates/plugin/pr-check.yml. Regenerate with scripts/vendor.ts in algoshred/ci-workflows,
+# vendored from BurdenOff/ci-workflows@cfa7916d0749dd04404ca84c1941e57fa7a28b5f # v2026.1203.1
+# source: templates/plugin/pr-check.yml. Regenerate with scripts/vendor.ts in BurdenOff/ci-workflows,
 # then put back the repository-specific `macos-helper` job and its place in
 # `pr-gate` needs (BOFF-17995; checked by src/__tests__/release-contract.test.ts).
 # PR check caller for a public vibe plugin (plan sections 8.2, 8.3 and 10.7).

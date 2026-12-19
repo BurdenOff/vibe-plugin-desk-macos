@@ -66,12 +66,12 @@
   ],
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/Algoshred/vibe-plugin-desk-macos.git"
+    "url": "git+https://github.com/BurdenOff/vibe-plugin-desk-macos.git"
   },
   "bugs": {
-    "url": "https://github.com/Algoshred/vibe-plugin-desk-macos/issues"
+    "url": "https://github.com/BurdenOff/vibe-plugin-desk-macos/issues"
   },
-  "homepage": "https://github.com/Algoshred/vibe-plugin-desk-macos#readme",
+  "homepage": "https://github.com/BurdenOff/vibe-plugin-desk-macos#readme",
   "publishConfig": {
     "access": "public",
     "registry": "https://registry.npmjs.org/"
