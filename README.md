@@ -1,6 +1,6 @@
 # @vibecontrols/vibe-plugin-desk-macos
 
-The macOS provider for BotManor Stewards desks (BOFF-16565). It puts the person's own Mac behind the common desk API of [`@vibecontrols/vibe-plugin-desk`](https://github.com/Algoshred/vibe-plugin-desk). No public tunnel is needed: actions reach the Mac over the agent's outbound command channel (BOFF-16560).
+The macOS provider for BotManor Stewards desks (BOFF-16565). It puts the person's own Mac behind the common desk API of [`@vibecontrols/vibe-plugin-desk`](https://github.com/BurdenOff/vibe-plugin-desk). No public tunnel is needed: actions reach the Mac over the agent's outbound command channel (BOFF-16560).
 
 Install it next to the desk meta plugin. The meta enforces fencing, idempotency, timeouts, local consent, the app allow list, the one-Steward-at-a-time rule and the kill switch (BOFF-16567). This plugin does the macOS work.
 
