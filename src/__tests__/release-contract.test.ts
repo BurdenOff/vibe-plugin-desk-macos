@@ -87,6 +87,62 @@ const APPLE_SECRET_SOURCES: Readonly<Record<string, string>> = {
   ),
 };
 
+/**
+ * The release's reusable workflow: a repository-owned copy of the vendored
+ * `ci-workflows--node-lib-release.yml` (BOFF-23460). A reusable workflow's job
+ * must name an environment itself, and the vendored file may not be edited
+ * (its hash is checked), so the copy adds the `build-environment` input and
+ * the build job's `environment` line, and nothing else.
+ */
+const RELEASE_BUILD_WORKFLOW = "release-build-macos.yml";
+
+/** The copy as it must be: the vendored text with exactly those additions. */
+function repositoryOwnedReleaseBuild(vendored: string): string {
+  const header = [
+    "# Repository-owned copy of ci-workflows--node-lib-release.yml (BOFF-23460).",
+    "# It differs from that vendored file only by the `build-environment` input and",
+    "# the build job's `environment` line, so that the build job can read the",
+    "# notary values from this repository's macos-release environment (a reusable",
+    "# workflow's job must name the environment itself). The vendored file stays",
+    "# unchanged, because its hash is checked. src/__tests__/release-contract.test.ts",
+    "# rebuilds this file from the vendored one and fails on any other difference,",
+    "# so a re-vendor shows up here. Drop this copy once the ci-workflows reusable",
+    "# workflow takes an environment input.",
+    "",
+  ].join("\n");
+  const vendoredLines = vendored.split("\n");
+  expect(vendoredLines[0]).toStartWith("# vendored from ");
+  expect(vendoredLines[1]).toStartWith(
+    "# source: .github/workflows/node-lib-release.yml.",
+  );
+  const once = (text: string, from: string, to: string): string => {
+    expect(text.split(from)).toHaveLength(2);
+    return text.replace(from, to);
+  };
+  const notariseInput = "      macos-notarise:\n        description:";
+  const buildJob =
+    "  build:\n    name: Build, sign and pack\n    runs-on: ${{ inputs.runs-on || 'ubuntu-latest' }}\n";
+  let copy = header + vendoredLines.slice(2).join("\n");
+  copy = once(
+    copy,
+    notariseInput,
+    [
+      "      build-environment:",
+      '        description: "GitHub environment of the build job; its secrets take precedence over secrets of the same name passed by the caller. Empty = no environment."',
+      "        required: false",
+      "        type: string",
+      '        default: ""',
+      notariseInput,
+    ].join("\n"),
+  );
+  copy = once(
+    copy,
+    buildJob,
+    `${buildJob}    environment: \${{ inputs.build-environment }}\n`,
+  );
+  return copy;
+}
+
 /** The notarisation gate's step that checks the Apple secrets. */
 function gateSecretStep(gate: Mapping): Mapping {
   const list = Array.isArray(gate.steps) ? gate.steps.filter(isMapping) : [];
@@ -304,8 +360,8 @@ describe("release contract for the helper app", () => {
     }
   });
 
-  it("the vendored reusable workflow hands the Apple secrets to the build command only", () => {
-    const reusable = workflow("ci-workflows--node-lib-release.yml");
+  it("the release's reusable workflow hands the Apple secrets to the build command only", () => {
+    const reusable = workflow(RELEASE_BUILD_WORKFLOW);
     const call = mappingAt(reusable, ["on", "workflow_call"]);
     expect(mappingAt(call, ["inputs", "macos-notarise"]).default).toBe(false);
     expect(mappingAt(call, ["inputs", "build-environment"]).default).toBe("");
@@ -324,6 +380,21 @@ describe("release contract for the helper app", () => {
     );
     const publishJob = JSON.stringify(mappingAt(reusable, ["jobs", "publish"]));
     expect(publishJob).not.toContain("APPLE_");
+    // Only the build job names an environment; the publish job (npm) never
+    // runs in the notary environment.
+    expect(
+      mappingAt(reusable, ["jobs", "publish"]).environment,
+    ).toBeUndefined();
+  });
+
+  it("the release calls the repository-owned copy, which differs from the vendored reusable workflow only by the environment (BOFF-23460)", () => {
+    const publish = mappingAt(workflow("release.yml"), ["jobs", "publish"]);
+    expect(publish.uses).toBe(`./.github/workflows/${RELEASE_BUILD_WORKFLOW}`);
+    const vendored = read(
+      ".github/workflows/ci-workflows--node-lib-release.yml",
+    );
+    const copy = read(`.github/workflows/${RELEASE_BUILD_WORKFLOW}`);
+    expect(copy).toBe(repositoryOwnedReleaseBuild(vendored));
   });
 
   it("notarises through scripts/macos-notarise.sh and fails closed", () => {

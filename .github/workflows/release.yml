@@ -60,7 +60,9 @@
 # The environment admits only the `main` branch and CalVer release tags
 # (deployment branch and tag policies), so a pull request, a fork or any other
 # branch never receives them. The notarisation gate and the reusable
-# workflow's build job (input `build-environment`) are the only jobs that name
+# workflow's build job (input `build-environment` of release-build-macos.yml,
+# the repository-owned copy of the vendored reusable workflow) are the only
+# jobs that name
 # the environment; GitHub gives an environment secret precedence over a
 # secret of the same name, so this caller passes no notary secret itself. The
 # gate also refuses a release tag whose commit is not on `main`.
@@ -186,7 +188,9 @@ jobs:
 
   publish:
     needs: notarisation-gate
-    uses: ./.github/workflows/ci-workflows--node-lib-release.yml
+    # The repository-owned copy of ci-workflows--node-lib-release.yml with an
+    # environment for the build job (BOFF-23460, see its header).
+    uses: ./.github/workflows/release-build-macos.yml
     permissions:
       contents: read
       id-token: write
