@@ -43,33 +43,33 @@
 # five Apple credentials to the reusable workflow, which hands them to
 # scripts/release-build.sh's environment only, never to the plugin signature,
 # pack or publish steps. The reusable workflow names its inputs APPLE_*.
-# The certificate pair comes from the organisation secrets the Electron
-# desktop apps already sign with, which are shared with this repository by
-# name (owner decision, 2026-12-03):
-#   APPLE_DEVELOPER_ID_P12      <- MAC_CSC_LINK (base64 .p12, "Developer ID
-#                                  Application: Algoshred Technologies Private
-#                                  Limited (2DBS3TWXVK)")
-#   APPLE_DEVELOPER_ID_PASSWORD <- MAC_CSC_KEY_PASSWORD
-# The three App Store Connect notary values live in this repository's
-# `macos-release` environment (BOFF-23460), under the reusable workflow's own
-# input names, because the organisation copies (APP_STORE_CONNECT_*) are
-# visible to private repositories only and this plugin is to be public:
-#   APPLE_NOTARY_KEY            (base64 .p8)
+# All five values live in this repository's `macos-release` environment
+# (BOFF-23460), under the reusable workflow's own input names:
+#   APPLE_DEVELOPER_ID_P12      (base64 .p12, "Developer ID Application:
+#                                Algoshred Technologies Private Limited
+#                                (2DBS3TWXVK)", the certificate the Electron
+#                                desktop apps sign with)
+#   APPLE_DEVELOPER_ID_PASSWORD
+#   APPLE_NOTARY_KEY            (base64 .p8, App Store Connect API key)
 #   APPLE_NOTARY_KEY_ID
 #   APPLE_NOTARY_ISSUER_ID
-# The environment admits only the `main` branch and CalVer release tags
-# (deployment branch and tag policies), so a pull request, a fork or any other
-# branch never receives them. The notarisation gate and the reusable
-# workflow's build job (input `build-environment` of release-build-macos.yml,
-# the repository-owned copy of the vendored reusable workflow) are the only
-# jobs that name
-# the environment; GitHub gives an environment secret precedence over a
-# secret of the same name, so this caller passes the notary secrets under
-# their own names (empty in the caller) and the build job's environment
-# fills them. The
-# gate also refuses a release tag whose commit is not on `main`.
-# Rotation: set the three values again with `gh secret set <NAME> --env
-# macos-release` reading the value from standard input.
+# None of them is a repository or organisation secret of this repository:
+# a secret of either kind reaches every workflow run in the repository,
+# including a changed workflow pushed to any branch. The environment admits
+# only the `main` branch (deployment branch policy), and `main` changes only
+# through a reviewed pull request, so a pull request, a fork, another branch
+# or a tag never receives them. A run started by a release tag is therefore
+# refused at the notarisation gate; to release a given version, dispatch this
+# workflow on `main` with the `version` input. The notarisation gate and the
+# reusable workflow's build job (input `build-environment` of
+# release-build-macos.yml, the repository-owned copy of the vendored reusable
+# workflow) are the only jobs that name the environment; GitHub gives an
+# environment secret precedence over a secret of the same name, so this
+# caller passes the five secrets under their own names (empty in the caller)
+# and the build job's environment fills them. The gate also refuses a release
+# tag whose commit is not on `main`, should a tag policy ever be added.
+# Rotation: set a value again with `gh secret set <NAME> --env macos-release`
+# reading the value from standard input.
 # The expected team (2DBS3TWXVK) is pinned in scripts/macos-notarise.sh rather
 # than read from APPLE_TEAM_ID, so a changed secret cannot change the team that
 # users' permission grants are bound to. With MACOS_NOTARISE=true the
@@ -131,8 +131,8 @@ jobs:
     # A dry run also goes to a GitHub-hosted runner: it may start from a branch, and the trusted runner group serves main only (BOFF-23460).
     runs-on: ${{ (!github.event.repository.private || inputs.dry-run == true) && 'ubuntu-latest' || vars.LINUX_TRUSTED_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 5
-    # The notary values are secrets of this environment (see the header). Its
-    # branch and tag policies refuse every other ref before this job starts.
+    # The Apple values are secrets of this environment (see the header). Its
+    # branch policy refuses every other ref before this job starts.
     environment: macos-release
     permissions:
       contents: read
@@ -159,8 +159,8 @@ jobs:
       - name: Require MACOS_NOTARISE=true and every Apple secret
         env:
           MACOS_NOTARISE: ${{ vars.MACOS_NOTARISE }}
-          APPLE_DEVELOPER_ID_P12: ${{ secrets.MAC_CSC_LINK }}
-          APPLE_DEVELOPER_ID_PASSWORD: ${{ secrets.MAC_CSC_KEY_PASSWORD }}
+          APPLE_DEVELOPER_ID_P12: ${{ secrets.APPLE_DEVELOPER_ID_P12 }}
+          APPLE_DEVELOPER_ID_PASSWORD: ${{ secrets.APPLE_DEVELOPER_ID_PASSWORD }}
           APPLE_NOTARY_KEY: ${{ secrets.APPLE_NOTARY_KEY }}
           APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
           APPLE_NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
@@ -170,13 +170,12 @@ jobs:
             echo "::error::Releases of this package must be notarised: set the repository variable MACOS_NOTARISE to 'true'."
             exit 1
           fi
-          # Each pair is the reusable workflow's input name and the secret
-          # that fills it: an organisation secret, or a secret of the
-          # macos-release environment.
+          # Each pair is the reusable workflow's input name and the secret of
+          # the macos-release environment that fills it.
           missing=()
           for pair in \
-            APPLE_DEVELOPER_ID_P12:MAC_CSC_LINK \
-            APPLE_DEVELOPER_ID_PASSWORD:MAC_CSC_KEY_PASSWORD \
+            APPLE_DEVELOPER_ID_P12:macos-release/APPLE_DEVELOPER_ID_P12 \
+            APPLE_DEVELOPER_ID_PASSWORD:macos-release/APPLE_DEVELOPER_ID_PASSWORD \
             APPLE_NOTARY_KEY:macos-release/APPLE_NOTARY_KEY \
             APPLE_NOTARY_KEY_ID:macos-release/APPLE_NOTARY_KEY_ID \
             APPLE_NOTARY_ISSUER_ID:macos-release/APPLE_NOTARY_ISSUER_ID; do
@@ -230,17 +229,16 @@ jobs:
       # the reusable workflow checks the secrets again before the build.
       macos-notarise: true
       # The build job runs in the macos-release environment, whose secrets
-      # fill APPLE_NOTARY_KEY, APPLE_NOTARY_KEY_ID and APPLE_NOTARY_ISSUER_ID.
+      # fill the five APPLE_* secrets below.
       build-environment: macos-release
     secrets:
       PLUGIN_SIGNING_KEY: ${{ secrets.VIBE_PLUGIN_SIGNING_KEY }}
-      # The organisation secrets the Electron desktop apps sign with (see the
-      # header). The reusable workflow passes them to the build command alone.
-      APPLE_DEVELOPER_ID_P12: ${{ secrets.MAC_CSC_LINK }}
-      APPLE_DEVELOPER_ID_PASSWORD: ${{ secrets.MAC_CSC_KEY_PASSWORD }}
-      # The three notary secrets are declared here under their own names so
+      APPLE_DEVELOPER_ID_P12: ${{ secrets.APPLE_DEVELOPER_ID_P12 }}
+      APPLE_DEVELOPER_ID_PASSWORD: ${{ secrets.APPLE_DEVELOPER_ID_PASSWORD }}
+      # The five Apple secrets are declared here under their own names so
       # that the reusable workflow receives them; this job has no environment,
-      # so the values passed are empty. The build job runs in the
+      # so the values passed are empty. The reusable workflow passes them to
+      # the build command alone. The build job runs in the
       # macos-release environment, and GitHub gives that environment's secret
       # of the same name precedence over the passed one.
       APPLE_NOTARY_KEY: ${{ secrets.APPLE_NOTARY_KEY }}
