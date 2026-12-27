@@ -5,7 +5,7 @@
 # Developer ID signing and notarisation of the macOS desk helper (BOFF-18070).
 #
 # Sourced by scripts/release-build.sh when MACOS_NOTARISE=true; never run on
-# its own. The plan is Algoshred/dev
+# its own. The plan is in the internal BurdenOff/dev repository (not public),
 # platform/context/automation/fluidgrids-rpa/MACOS_SIGNING_AND_NOTARISATION.md,
 # "The CI change that follows HG-2":
 #

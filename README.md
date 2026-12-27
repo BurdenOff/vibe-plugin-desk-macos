@@ -110,7 +110,7 @@ The tests run on any OS against a fake native layer (`src/__tests__/fake-native.
 
 These need a real Mac (macOS 14 or later) and are not covered by the tests:
 
-1. `bun run build:helper` builds the universal helper app. Without a Developer ID identity (`MACOS_SIGN_IDENTITY`) it is signed ad hoc, which is fine for local testing; released packages are always notarised. macOS ties an ad-hoc signed app's grants to that exact build, so a person turns the permissions on again after each local rebuild. See `platform/context/automation/fluidgrids-rpa/MACOS_SIGNING_AND_NOTARISATION.md` in algoshred/dev for what macOS does without notarisation and the steps to add it.
+1. `bun run build:helper` builds the universal helper app. Without a Developer ID identity (`MACOS_SIGN_IDENTITY`) it is signed ad hoc, which is fine for local testing; released packages are always notarised. macOS ties an ad-hoc signed app's grants to that exact build, so a person turns the permissions on again after each local rebuild. Apple's guide [Notarizing macOS software before distribution](https://developer.apple.com/documentation/security/notarizing-macos-software-before-distribution) explains what macOS does with software that is not notarised.
 2. System Settings lists "VibeControls Desk Helper", not `bun`, under Accessibility and Screen & System Audio Recording.
 3. First action: the Accessibility and Screen Recording prompts appear and the failure message names the right pane. On macOS 15 the pane is "Screen & System Audio Recording".
 4. A native app task (for example: focus Notes, click a note, type text) runs from a Steward through the agent with no public tunnel.
