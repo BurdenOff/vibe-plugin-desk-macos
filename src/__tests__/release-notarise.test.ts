@@ -309,7 +309,7 @@ describe("release-build.sh with MACOS_NOTARISE=true", () => {
     });
     expect(r.status).toBe(1);
     expect(r.output).toContain(
-      "these are empty: APPLE_DEVELOPER_ID_PASSWORD (organisation secret MAC_CSC_KEY_PASSWORD), APPLE_NOTARY_KEY (organisation secret APP_STORE_CONNECT_API_KEY_BASE64)",
+      "these are empty: APPLE_DEVELOPER_ID_PASSWORD (organisation secret MAC_CSC_KEY_PASSWORD), APPLE_NOTARY_KEY (secret APPLE_NOTARY_KEY of the macos-release environment)",
     );
     expect(calls(r, "bun")).toEqual([]);
     expect(calls(r, "security")).toEqual([]);
@@ -357,11 +357,11 @@ describe("release-build.sh with MACOS_NOTARISE=true", () => {
     expectKeychainGone(r);
   });
 
-  it("refuses a notary key that is not base64, naming its organisation secret", () => {
+  it("refuses a notary key that is not base64, naming where its secret lives", () => {
     const r = notarised({ APPLE_NOTARY_KEY: "%%%not base64%%%" });
     expect(r.status).toBe(1);
     expect(r.output).toContain(
-      "APPLE_NOTARY_KEY (organisation secret APP_STORE_CONNECT_API_KEY_BASE64) is not valid base64",
+      "APPLE_NOTARY_KEY (secret APPLE_NOTARY_KEY of the macos-release environment) is not valid base64",
     );
     expect(calls(r, "xcrun")).toEqual([]);
     expectNoSecretIn(r.output);

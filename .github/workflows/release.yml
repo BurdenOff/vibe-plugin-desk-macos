@@ -42,17 +42,30 @@
 # and notarisation of the helper. The publish job passes `macos-notarise` and
 # five Apple credentials to the reusable workflow, which hands them to
 # scripts/release-build.sh's environment only, never to the plugin signature,
-# pack or publish steps. The reusable workflow names its inputs APPLE_*; this
-# caller fills them from the organisation secrets the Electron desktop apps
-# already sign and notarise with, so a rotation updates one secret per
-# credential (owner decision, 2026-12-03):
+# pack or publish steps. The reusable workflow names its inputs APPLE_*.
+# The certificate pair comes from the organisation secrets the Electron
+# desktop apps already sign with, which are shared with this repository by
+# name (owner decision, 2026-12-03):
 #   APPLE_DEVELOPER_ID_P12      <- MAC_CSC_LINK (base64 .p12, "Developer ID
 #                                  Application: Algoshred Technologies Private
 #                                  Limited (2DBS3TWXVK)")
 #   APPLE_DEVELOPER_ID_PASSWORD <- MAC_CSC_KEY_PASSWORD
-#   APPLE_NOTARY_KEY            <- APP_STORE_CONNECT_API_KEY_BASE64 (base64 .p8)
-#   APPLE_NOTARY_KEY_ID         <- APP_STORE_CONNECT_KEY_ID
-#   APPLE_NOTARY_ISSUER_ID      <- APP_STORE_CONNECT_ISSUER_ID
+# The three App Store Connect notary values live in this repository's
+# `macos-release` environment (BOFF-23460), under the reusable workflow's own
+# input names, because the organisation copies (APP_STORE_CONNECT_*) are
+# visible to private repositories only and this plugin is to be public:
+#   APPLE_NOTARY_KEY            (base64 .p8)
+#   APPLE_NOTARY_KEY_ID
+#   APPLE_NOTARY_ISSUER_ID
+# The environment admits only the `main` branch and CalVer release tags
+# (deployment branch and tag policies), so a pull request, a fork or any other
+# branch never receives them. The notarisation gate and the reusable
+# workflow's build job (input `build-environment`) are the only jobs that name
+# the environment; GitHub gives an environment secret precedence over a
+# secret of the same name, so this caller passes no notary secret itself. The
+# gate also refuses a release tag whose commit is not on `main`.
+# Rotation: set the three values again with `gh secret set <NAME> --env
+# macos-release` reading the value from standard input.
 # The expected team (2DBS3TWXVK) is pinned in scripts/macos-notarise.sh rather
 # than read from APPLE_TEAM_ID, so a changed secret cannot change the team that
 # users' permission grants are bound to. With MACOS_NOTARISE=true the
@@ -91,6 +104,11 @@ on:
         required: false
         type: string
         default: ''
+      dry-run:
+        description: Run every gate, the macOS build with Developer ID signing and notarisation, and `npm publish --dry-run`; publish, tag and release nothing.
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -108,31 +126,55 @@ jobs:
     # Self-hosted runners only while the repository is private: the runner groups refuse public repositories, so a public run goes to GitHub-hosted runners (BOFF-36147).
     runs-on: ${{ !github.event.repository.private && 'ubuntu-latest' || vars.LINUX_TRUSTED_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 5
-    permissions: {}
+    # The notary values are secrets of this environment (see the header). Its
+    # branch and tag policies refuse every other ref before this job starts.
+    environment: macos-release
+    permissions:
+      contents: read
     steps:
+      - name: Require a release tag to point at a commit on main
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          # "behind" or "identical": the tagged commit is main itself or one
+          # of its ancestors.
+          status=$(gh api "repos/${REPO}/compare/main...${SHA}" --jq '.status')
+          case "$status" in
+            behind | identical) echo "The tagged commit is on main." ;;
+            *)
+              echo "::error::A release tag must point at a commit on main (compare status: ${status})."
+              exit 1
+              ;;
+          esac
+
       - name: Require MACOS_NOTARISE=true and every Apple secret
         env:
           MACOS_NOTARISE: ${{ vars.MACOS_NOTARISE }}
           APPLE_DEVELOPER_ID_P12: ${{ secrets.MAC_CSC_LINK }}
           APPLE_DEVELOPER_ID_PASSWORD: ${{ secrets.MAC_CSC_KEY_PASSWORD }}
-          APPLE_NOTARY_KEY: ${{ secrets.APP_STORE_CONNECT_API_KEY_BASE64 }}
-          APPLE_NOTARY_KEY_ID: ${{ secrets.APP_STORE_CONNECT_KEY_ID }}
-          APPLE_NOTARY_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
+          APPLE_NOTARY_KEY: ${{ secrets.APPLE_NOTARY_KEY }}
+          APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          APPLE_NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
         run: |
           set -euo pipefail
           if [ "${MACOS_NOTARISE:-}" != "true" ]; then
             echo "::error::Releases of this package must be notarised: set the repository variable MACOS_NOTARISE to 'true'."
             exit 1
           fi
-          # Each pair is the reusable workflow's input name and the
-          # organisation secret that fills it.
+          # Each pair is the reusable workflow's input name and the secret
+          # that fills it: an organisation secret, or a secret of the
+          # macos-release environment.
           missing=()
           for pair in \
             APPLE_DEVELOPER_ID_P12:MAC_CSC_LINK \
             APPLE_DEVELOPER_ID_PASSWORD:MAC_CSC_KEY_PASSWORD \
-            APPLE_NOTARY_KEY:APP_STORE_CONNECT_API_KEY_BASE64 \
-            APPLE_NOTARY_KEY_ID:APP_STORE_CONNECT_KEY_ID \
-            APPLE_NOTARY_ISSUER_ID:APP_STORE_CONNECT_ISSUER_ID; do
+            APPLE_NOTARY_KEY:macos-release/APPLE_NOTARY_KEY \
+            APPLE_NOTARY_KEY_ID:macos-release/APPLE_NOTARY_KEY_ID \
+            APPLE_NOTARY_ISSUER_ID:macos-release/APPLE_NOTARY_ISSUER_ID; do
             name="${pair%%:*}"
             if [ -z "${!name:-}" ]; then missing+=("${pair#*:}"); fi
           done
@@ -153,6 +195,9 @@ jobs:
       # fails if package.json says otherwise.
       package-name: '@vibecontrols/${{ github.event.repository.name }}'
       version: ${{ inputs.version || '' }}
+      # A dispatch with dry-run builds, signs, notarises and packs, and runs
+      # `npm publish --dry-run`; a push is never a dry run.
+      dry-run: ${{ inputs.dry-run == true }}
       # The package ships a Swift helper app that only builds on macOS
       # (BOFF-17995), so the build job runs on a GitHub-hosted macOS runner
       # instead of the default ubuntu-latest (also GitHub-hosted). The publish
@@ -177,16 +222,17 @@ jobs:
       # when MACOS_NOTARISE is not 'true' or an Apple secret is missing, and
       # the reusable workflow checks the secrets again before the build.
       macos-notarise: true
+      # The build job runs in the macos-release environment, whose secrets
+      # fill APPLE_NOTARY_KEY, APPLE_NOTARY_KEY_ID and APPLE_NOTARY_ISSUER_ID.
+      build-environment: macos-release
     secrets:
       PLUGIN_SIGNING_KEY: ${{ secrets.VIBE_PLUGIN_SIGNING_KEY }}
-      # The organisation secrets the Electron desktop apps sign and notarise
-      # with (see the header). The reusable workflow passes them to the build
-      # command alone.
+      # The organisation secrets the Electron desktop apps sign with (see the
+      # header). The reusable workflow passes them to the build command alone.
+      # The three notary secrets come from the macos-release environment of
+      # the build job, so they are not passed here.
       APPLE_DEVELOPER_ID_P12: ${{ secrets.MAC_CSC_LINK }}
       APPLE_DEVELOPER_ID_PASSWORD: ${{ secrets.MAC_CSC_KEY_PASSWORD }}
-      APPLE_NOTARY_KEY: ${{ secrets.APP_STORE_CONNECT_API_KEY_BASE64 }}
-      APPLE_NOTARY_KEY_ID: ${{ secrets.APP_STORE_CONNECT_KEY_ID }}
-      APPLE_NOTARY_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
 
   finalize:
     needs: publish
@@ -199,3 +245,5 @@ jobs:
       registry: npm
       package-name: ${{ needs.publish.outputs.package-name }}
       version: ${{ needs.publish.outputs.version }}
+      # A dry run skips the registry wait, the tag and the GitHub Release.
+      dry-run: ${{ inputs.dry-run == true }}

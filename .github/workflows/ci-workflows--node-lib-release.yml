@@ -149,6 +149,11 @@ on:
         required: false
         type: string
         default: ""
+      build-environment:
+        description: "Repository-owned addition (BOFF-23460): GitHub environment of the build job, whose secrets then fill the secrets of the same name (GitHub gives an environment secret precedence over one the caller passes). Empty = no environment."
+        required: false
+        type: string
+        default: ""
       macos-notarise:
         description: "Sign the macOS app bundle with the Developer ID certificate and notarise it in the build command (BOFF-18070). Needs the five APPLE_* secrets and a macOS runner. Exported to the build command as MACOS_NOTARISE=true|false."
         required: false
@@ -193,6 +198,9 @@ jobs:
   build:
     name: Build, sign and pack
     runs-on: ${{ inputs.runs-on || 'ubuntu-latest' }}
+    # Repository-owned addition (BOFF-23460): an empty name means no
+    # environment, which keeps the template's behaviour.
+    environment: ${{ inputs.build-environment }}
     timeout-minutes: ${{ inputs.timeout-minutes }}
     permissions:
       contents: read
