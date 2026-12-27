@@ -5,7 +5,8 @@
  * stand-in Apple tools (security, codesign, xcrun, spctl, ditto, lipo), a
  * stand-in `bun`/`npm` and a stand-in `scripts/build-helper.sh`, all of which
  * log their arguments and which APPLE_* variables they could see. The tests
- * pin the plan in Algoshred/dev MACOS_SIGNING_AND_NOTARISATION.md: a
+ * pin the plan in MACOS_SIGNING_AND_NOTARISATION.md of the internal
+ * BurdenOff/dev repository: a
  * throw-away keychain that is always deleted, fail closed (never an ad-hoc
  * fallback), notarytool submit --wait, staple, stapler validate, Gatekeeper
  * "Notarized Developer ID" from team 2DBS3TWXVK, and credentials that never
