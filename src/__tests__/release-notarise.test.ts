@@ -309,7 +309,7 @@ describe("release-build.sh with MACOS_NOTARISE=true", () => {
     });
     expect(r.status).toBe(1);
     expect(r.output).toContain(
-      "these are empty: APPLE_DEVELOPER_ID_PASSWORD (organisation secret MAC_CSC_KEY_PASSWORD), APPLE_NOTARY_KEY (secret APPLE_NOTARY_KEY of the macos-release environment)",
+      "these are empty: APPLE_DEVELOPER_ID_PASSWORD (secret APPLE_DEVELOPER_ID_PASSWORD of the macos-release environment), APPLE_NOTARY_KEY (secret APPLE_NOTARY_KEY of the macos-release environment)",
     );
     expect(calls(r, "bun")).toEqual([]);
     expect(calls(r, "security")).toEqual([]);
@@ -352,7 +352,7 @@ describe("release-build.sh with MACOS_NOTARISE=true", () => {
     const r = notarised({ APPLE_DEVELOPER_ID_P12: "%%%not base64%%%" });
     expect(r.status).toBe(1);
     expect(r.output).toContain(
-      "APPLE_DEVELOPER_ID_P12 (organisation secret MAC_CSC_LINK) is not valid base64",
+      "APPLE_DEVELOPER_ID_P12 (secret APPLE_DEVELOPER_ID_P12 of the macos-release environment) is not valid base64",
     );
     expectKeychainGone(r);
   });

@@ -12,10 +12,8 @@
 # the helper is signed with the Developer ID Application certificate from
 # APPLE_DEVELOPER_ID_P12 / APPLE_DEVELOPER_ID_PASSWORD, notarised with the App
 # Store Connect key APPLE_NOTARY_KEY / APPLE_NOTARY_KEY_ID /
-# APPLE_NOTARY_ISSUER_ID (release.yml fills the certificate pair from the
-# organisation secrets MAC_CSC_LINK and MAC_CSC_KEY_PASSWORD, and the three
-# notary values from the secrets of the same names in the repository's
-# macos-release environment), stapled, and
+# APPLE_NOTARY_ISSUER_ID (release.yml fills all five from the secrets of the
+# same names in the repository's macos-release environment), stapled, and
 # checked with Gatekeeper
 # (scripts/macos-notarise.sh). Any failure fails the release; it never falls
 # back to an ad-hoc signature. Without MACOS_NOTARISE (the PR check, a local
