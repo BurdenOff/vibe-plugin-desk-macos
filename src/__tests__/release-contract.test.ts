@@ -191,8 +191,11 @@ describe("release contract for the helper app", () => {
     for (const [input, source] of Object.entries(ORG_SECRET_SOURCES)) {
       expect(secrets[input]).toBe(`\${{ secrets.${source} }}`);
     }
+    // The notary secrets are passed under their own names, so the reusable
+    // workflow declares them as received; the build job's environment then
+    // supplies the values (an environment secret takes precedence).
     for (const name of ENVIRONMENT_SECRETS) {
-      expect(secrets[name]).toBeUndefined();
+      expect(secrets[name]).toBe(`\${{ secrets.${name} }}`);
     }
   });
 

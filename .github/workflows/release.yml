@@ -64,7 +64,9 @@
 # the repository-owned copy of the vendored reusable workflow) are the only
 # jobs that name
 # the environment; GitHub gives an environment secret precedence over a
-# secret of the same name, so this caller passes no notary secret itself. The
+# secret of the same name, so this caller passes the notary secrets under
+# their own names (empty in the caller) and the build job's environment
+# fills them. The
 # gate also refuses a release tag whose commit is not on `main`.
 # Rotation: set the three values again with `gh secret set <NAME> --env
 # macos-release` reading the value from standard input.
@@ -234,10 +236,16 @@ jobs:
       PLUGIN_SIGNING_KEY: ${{ secrets.VIBE_PLUGIN_SIGNING_KEY }}
       # The organisation secrets the Electron desktop apps sign with (see the
       # header). The reusable workflow passes them to the build command alone.
-      # The three notary secrets come from the macos-release environment of
-      # the build job, so they are not passed here.
       APPLE_DEVELOPER_ID_P12: ${{ secrets.MAC_CSC_LINK }}
       APPLE_DEVELOPER_ID_PASSWORD: ${{ secrets.MAC_CSC_KEY_PASSWORD }}
+      # The three notary secrets are declared here under their own names so
+      # that the reusable workflow receives them; this job has no environment,
+      # so the values passed are empty. The build job runs in the
+      # macos-release environment, and GitHub gives that environment's secret
+      # of the same name precedence over the passed one.
+      APPLE_NOTARY_KEY: ${{ secrets.APPLE_NOTARY_KEY }}
+      APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+      APPLE_NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
 
   finalize:
     needs: publish
