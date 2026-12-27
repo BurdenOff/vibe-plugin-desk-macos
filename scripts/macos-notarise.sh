@@ -45,15 +45,16 @@ notarise_fail() {
 }
 
 # The name an operator acts on for a credential variable: the reusable
-# workflow's APPLE_* input and the organisation secret release.yml fills it
-# from. Names only, never values.
+# workflow's APPLE_* input and where release.yml fills it from (an
+# organisation secret, or a secret of the repository's macos-release
+# environment). Names only, never values.
 notarise_label() {
   case "$1" in
     notarise_p12) echo "APPLE_DEVELOPER_ID_P12 (organisation secret MAC_CSC_LINK)" ;;
     notarise_p12_password) echo "APPLE_DEVELOPER_ID_PASSWORD (organisation secret MAC_CSC_KEY_PASSWORD)" ;;
-    notarise_key) echo "APPLE_NOTARY_KEY (organisation secret APP_STORE_CONNECT_API_KEY_BASE64)" ;;
-    notarise_key_id) echo "APPLE_NOTARY_KEY_ID (organisation secret APP_STORE_CONNECT_KEY_ID)" ;;
-    notarise_issuer_id) echo "APPLE_NOTARY_ISSUER_ID (organisation secret APP_STORE_CONNECT_ISSUER_ID)" ;;
+    notarise_key) echo "APPLE_NOTARY_KEY (secret APPLE_NOTARY_KEY of the macos-release environment)" ;;
+    notarise_key_id) echo "APPLE_NOTARY_KEY_ID (secret APPLE_NOTARY_KEY_ID of the macos-release environment)" ;;
+    notarise_issuer_id) echo "APPLE_NOTARY_ISSUER_ID (secret APPLE_NOTARY_ISSUER_ID of the macos-release environment)" ;;
     *) echo "$1" ;;
   esac
 }

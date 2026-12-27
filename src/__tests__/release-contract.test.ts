@@ -55,18 +55,105 @@ const steps = (job: Mapping): string[] => {
 };
 
 /**
- * The reusable workflow's Apple inputs and the organisation secrets that fill
- * them (BOFF-18070, owner decision 2026-12-03): the secrets the Electron
- * desktop apps already sign and notarise with, so a rotation updates one
- * secret per credential and no copy goes stale.
+ * The reusable workflow's certificate inputs and the organisation secrets
+ * that fill them (BOFF-18070, owner decision 2026-12-03): the secrets the
+ * Electron desktop apps already sign with, shared with this repository by
+ * name, so a rotation updates one secret per credential.
  */
-const APPLE_SECRET_SOURCES: Readonly<Record<string, string>> = {
+const ORG_SECRET_SOURCES: Readonly<Record<string, string>> = {
   APPLE_DEVELOPER_ID_P12: "MAC_CSC_LINK",
   APPLE_DEVELOPER_ID_PASSWORD: "MAC_CSC_KEY_PASSWORD",
-  APPLE_NOTARY_KEY: "APP_STORE_CONNECT_API_KEY_BASE64",
-  APPLE_NOTARY_KEY_ID: "APP_STORE_CONNECT_KEY_ID",
-  APPLE_NOTARY_ISSUER_ID: "APP_STORE_CONNECT_ISSUER_ID",
 };
+
+/**
+ * The environment that holds the three App Store Connect notary values
+ * (BOFF-23460). The organisation copies (APP_STORE_CONNECT_*) are visible to
+ * private repositories only, and this plugin is to be public, so the values
+ * live in an environment of this repository that only `main` and release
+ * tags can use. Its secrets carry the reusable workflow's input names.
+ */
+const NOTARY_ENVIRONMENT = "macos-release";
+const ENVIRONMENT_SECRETS = [
+  "APPLE_NOTARY_KEY",
+  "APPLE_NOTARY_KEY_ID",
+  "APPLE_NOTARY_ISSUER_ID",
+] as const;
+
+/** Every Apple input with the secret name the gate reports for it. */
+const APPLE_SECRET_SOURCES: Readonly<Record<string, string>> = {
+  ...ORG_SECRET_SOURCES,
+  ...Object.fromEntries(
+    ENVIRONMENT_SECRETS.map((name) => [name, `${NOTARY_ENVIRONMENT}/${name}`]),
+  ),
+};
+
+/**
+ * The release's reusable workflow: a repository-owned copy of the vendored
+ * `ci-workflows--node-lib-release.yml` (BOFF-23460). A reusable workflow's job
+ * must name an environment itself, and the vendored file may not be edited
+ * (its hash is checked), so the copy adds the `build-environment` input and
+ * the build job's `environment` line, and nothing else.
+ */
+const RELEASE_BUILD_WORKFLOW = "release-build-macos.yml";
+
+/** The copy as it must be: the vendored text with exactly those additions. */
+function repositoryOwnedReleaseBuild(vendored: string): string {
+  const header = [
+    "# Repository-owned copy of ci-workflows--node-lib-release.yml (BOFF-23460).",
+    "# It differs from that vendored file only by the `build-environment` input and",
+    "# the build job's `environment` line, so that the build job can read the",
+    "# notary values from this repository's macos-release environment (a reusable",
+    "# workflow's job must name the environment itself). The vendored file stays",
+    "# unchanged, because its hash is checked. src/__tests__/release-contract.test.ts",
+    "# rebuilds this file from the vendored one and fails on any other difference,",
+    "# so a re-vendor shows up here. Drop this copy once the ci-workflows reusable",
+    "# workflow takes an environment input.",
+    "",
+  ].join("\n");
+  const vendoredLines = vendored.split("\n");
+  expect(vendoredLines[0]).toStartWith("# vendored from ");
+  expect(vendoredLines[1]).toStartWith(
+    "# source: .github/workflows/node-lib-release.yml.",
+  );
+  const once = (text: string, from: string, to: string): string => {
+    expect(text.split(from)).toHaveLength(2);
+    return text.replace(from, to);
+  };
+  const notariseInput = "      macos-notarise:\n        description:";
+  const buildJob =
+    "  build:\n    name: Build, sign and pack\n    runs-on: ${{ inputs.runs-on || 'ubuntu-latest' }}\n";
+  let copy = header + vendoredLines.slice(2).join("\n");
+  copy = once(
+    copy,
+    notariseInput,
+    [
+      "      build-environment:",
+      '        description: "GitHub environment of the build job; its secrets take precedence over secrets of the same name passed by the caller. Empty = no environment."',
+      "        required: false",
+      "        type: string",
+      '        default: ""',
+      notariseInput,
+    ].join("\n"),
+  );
+  copy = once(
+    copy,
+    buildJob,
+    `${buildJob}    environment: \${{ inputs.build-environment }}\n`,
+  );
+  return copy;
+}
+
+/** The notarisation gate's step that checks the Apple secrets. */
+function gateSecretStep(gate: Mapping): Mapping {
+  const list = Array.isArray(gate.steps) ? gate.steps.filter(isMapping) : [];
+  const step = list.find(
+    (candidate) =>
+      candidate.name === "Require MACOS_NOTARISE=true and every Apple secret",
+  );
+  if (step === undefined)
+    throw new Error("notarisation-gate has no secret step");
+  return step;
+}
 
 describe("release contract for the helper app", () => {
   it("builds the release on macOS with scripts/release-build.sh", () => {
@@ -93,21 +180,34 @@ describe("release contract for the helper app", () => {
     );
   });
 
-  it("passes the Apple notarisation inputs to the release build (BOFF-18070)", () => {
+  it("passes the Apple notarisation inputs to the release build (BOFF-18070, BOFF-23460)", () => {
     const publish = mappingAt(workflow("release.yml"), ["jobs", "publish"]);
     const inputs = mappingAt(publish, ["with"]);
     expect(inputs["macos-notarise"]).toBe(true);
+    // The build job runs in the notary environment, whose secrets fill the
+    // three notary inputs; the caller passes only the certificate pair.
+    expect(inputs["build-environment"]).toBe(NOTARY_ENVIRONMENT);
     const secrets = mappingAt(publish, ["secrets"]);
-    for (const [input, source] of Object.entries(APPLE_SECRET_SOURCES)) {
+    for (const [input, source] of Object.entries(ORG_SECRET_SOURCES)) {
       expect(secrets[input]).toBe(`\${{ secrets.${source} }}`);
+    }
+    // The notary secrets are passed under their own names, so the reusable
+    // workflow declares them as received; the build job's environment then
+    // supplies the values (an environment secret takes precedence).
+    for (const name of ENVIRONMENT_SECRETS) {
+      expect(secrets[name]).toBe(`\${{ secrets.${name} }}`);
     }
   });
 
-  it("fills the Apple inputs from the existing organisation secrets only (BOFF-18070)", () => {
+  it("reads the notary values from the environment, never from the private-only organisation copies (BOFF-23460)", () => {
     const text = read(".github/workflows/release.yml");
-    // No duplicate APPLE_* organisation secret is read any more: a stale copy
-    // would keep signing with a credential after its rotation.
-    expect(text).not.toMatch(/secrets\.APPLE_/);
+    expect(text).not.toMatch(/secrets\.APP_STORE_CONNECT_/);
+    // The only APPLE_* secrets read are the environment's three notary
+    // values, in the notarisation gate.
+    const named = [...text.matchAll(/secrets\.(APPLE_[A-Z_]+)/g)].map(
+      (match) => match[1],
+    );
+    expect([...new Set(named)].sort()).toEqual([...ENVIRONMENT_SECRETS].sort());
     // The expected team stays pinned in the script, not taken from a secret.
     expect(text).not.toContain("secrets.APPLE_TEAM_ID");
     expect(read("scripts/macos-notarise.sh")).toContain(
@@ -123,17 +223,20 @@ describe("release contract for the helper app", () => {
     expect(Array.isArray(needs) ? needs : [needs]).toContain(
       "notarisation-gate",
     );
-    const list = Array.isArray(gate.steps) ? gate.steps.filter(isMapping) : [];
-    expect(list).toHaveLength(1);
-    const step = list[0];
-    if (step === undefined) throw new Error("notarisation-gate has no step");
+    expect(gate.environment).toBe(NOTARY_ENVIRONMENT);
+    const step = gateSecretStep(gate);
     const env = mappingAt(step, ["env"]);
     expect(env.MACOS_NOTARISE).toBe("${{ vars.MACOS_NOTARISE }}");
     const run = typeof step.run === "string" ? step.run : "";
     expect(run).toContain('if [ "${MACOS_NOTARISE:-}" != "true" ]; then');
-    for (const [input, source] of Object.entries(APPLE_SECRET_SOURCES)) {
+    for (const [input, source] of Object.entries(ORG_SECRET_SOURCES)) {
       expect(env[input]).toBe(`\${{ secrets.${source} }}`);
-      // The gate checks the input and names the organisation secret.
+    }
+    for (const name of ENVIRONMENT_SECRETS) {
+      expect(env[name]).toBe(`\${{ secrets.${name} }}`);
+    }
+    for (const [input, source] of Object.entries(APPLE_SECRET_SOURCES)) {
+      // The gate checks the input and names the secret that fills it.
       expect(run).toContain(`${input}:${source}`);
     }
     expect(run).toContain("exit 1");
@@ -146,9 +249,8 @@ describe("release contract for the helper app", () => {
       "jobs",
       "notarisation-gate",
     ]);
-    const list = Array.isArray(gate.steps) ? gate.steps.filter(isMapping) : [];
-    const step = list[0];
-    if (step === undefined || typeof step.run !== "string") {
+    const step = gateSecretStep(gate);
+    if (typeof step.run !== "string") {
       throw new Error("notarisation-gate has no run step");
     }
     const script = step.run;
@@ -176,7 +278,7 @@ describe("release contract for the helper app", () => {
       inputs.filter((input) => input !== "APPLE_NOTARY_KEY"),
     );
     expect(partial.code).toBe(1);
-    expect(partial.out).toContain("APP_STORE_CONNECT_API_KEY_BASE64");
+    expect(partial.out).toContain("macos-release/APPLE_NOTARY_KEY");
     expect(partial.out).not.toContain("MAC_CSC_LINK");
     expect(partial.out).not.toContain(sentinel);
 
@@ -190,6 +292,35 @@ describe("release contract for the helper app", () => {
     expect(all.code).toBe(0);
     expect(all.out).toContain("Notarisation is configured.");
     expect(all.out).not.toContain(sentinel);
+  });
+
+  it("refuses a release tag that is not on main before it checks any secret (BOFF-23460)", () => {
+    const gate = mappingAt(workflow("release.yml"), [
+      "jobs",
+      "notarisation-gate",
+    ]);
+    const list = Array.isArray(gate.steps) ? gate.steps.filter(isMapping) : [];
+    const first = list[0];
+    if (first === undefined) throw new Error("notarisation-gate has no step");
+    expect(first.if).toBe("github.ref_type == 'tag'");
+    const run = typeof first.run === "string" ? first.run : "";
+    expect(run).toContain("compare/main...${SHA}");
+    expect(run).toContain("behind | identical)");
+    expect(run).toContain("exit 1");
+    expect(JSON.stringify(first)).not.toContain("secrets.");
+  });
+
+  it("offers a dry run that publishes, tags and releases nothing (BOFF-23460)", () => {
+    const document = workflow("release.yml");
+    const dispatch = mappingAt(document, ["on", "workflow_dispatch", "inputs"]);
+    const dryRun = mappingAt(dispatch, ["dry-run"]);
+    expect(dryRun.type).toBe("boolean");
+    expect(dryRun.default).toBe(false);
+    for (const job of ["publish", "finalize"]) {
+      expect(mappingAt(document, ["jobs", job, "with"])["dry-run"]).toBe(
+        "${{ inputs.dry-run == true }}",
+      );
+    }
   });
 
   it("refuses an ad-hoc release build under release.yml (BOFF-18070)", () => {
@@ -232,11 +363,13 @@ describe("release contract for the helper app", () => {
     }
   });
 
-  it("the vendored reusable workflow hands the Apple secrets to the build command only", () => {
-    const reusable = workflow("ci-workflows--node-lib-release.yml");
+  it("the release's reusable workflow hands the Apple secrets to the build command only", () => {
+    const reusable = workflow(RELEASE_BUILD_WORKFLOW);
     const call = mappingAt(reusable, ["on", "workflow_call"]);
     expect(mappingAt(call, ["inputs", "macos-notarise"]).default).toBe(false);
+    expect(mappingAt(call, ["inputs", "build-environment"]).default).toBe("");
     const build = mappingAt(reusable, ["jobs", "build"]);
+    expect(build.environment).toBe("${{ inputs.build-environment }}");
     const list = Array.isArray(build.steps)
       ? build.steps.filter(isMapping)
       : [];
@@ -250,6 +383,21 @@ describe("release contract for the helper app", () => {
     );
     const publishJob = JSON.stringify(mappingAt(reusable, ["jobs", "publish"]));
     expect(publishJob).not.toContain("APPLE_");
+    // Only the build job names an environment; the publish job (npm) never
+    // runs in the notary environment.
+    expect(
+      mappingAt(reusable, ["jobs", "publish"]).environment,
+    ).toBeUndefined();
+  });
+
+  it("the release calls the repository-owned copy, which differs from the vendored reusable workflow only by the environment (BOFF-23460)", () => {
+    const publish = mappingAt(workflow("release.yml"), ["jobs", "publish"]);
+    expect(publish.uses).toBe(`./.github/workflows/${RELEASE_BUILD_WORKFLOW}`);
+    const vendored = read(
+      ".github/workflows/ci-workflows--node-lib-release.yml",
+    );
+    const copy = read(`.github/workflows/${RELEASE_BUILD_WORKFLOW}`);
+    expect(copy).toBe(repositoryOwnedReleaseBuild(vendored));
   });
 
   it("notarises through scripts/macos-notarise.sh and fails closed", () => {
