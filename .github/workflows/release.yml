@@ -126,7 +126,8 @@ jobs:
   notarisation-gate:
     name: Notarisation is configured
     # Self-hosted runners only while the repository is private: the runner groups refuse public repositories, so a public run goes to GitHub-hosted runners (BOFF-36147).
-    runs-on: ${{ !github.event.repository.private && 'ubuntu-latest' || vars.LINUX_TRUSTED_RUNNER || 'ubuntu-latest' }}
+    # A dry run also goes to a GitHub-hosted runner: it may start from a branch, and the trusted runner group serves main only (BOFF-23460).
+    runs-on: ${{ (!github.event.repository.private || inputs.dry-run == true) && 'ubuntu-latest' || vars.LINUX_TRUSTED_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 5
     # The notary values are secrets of this environment (see the header). Its
     # branch and tag policies refuse every other ref before this job starts.
@@ -245,7 +246,8 @@ jobs:
       contents: write
     with:
       # Self-hosted runners only while the repository is private: the runner groups refuse public repositories, so a public run goes to GitHub-hosted runners (BOFF-36147).
-      runs-on: ${{ !github.event.repository.private && 'ubuntu-latest' || vars.LINUX_TRUSTED_RUNNER || 'ubuntu-latest' }}
+      # A dry run also goes to a GitHub-hosted runner (see notarisation-gate).
+      runs-on: ${{ (!github.event.repository.private || inputs.dry-run == true) && 'ubuntu-latest' || vars.LINUX_TRUSTED_RUNNER || 'ubuntu-latest' }}
       registry: npm
       package-name: ${{ needs.publish.outputs.package-name }}
       version: ${{ needs.publish.outputs.version }}
