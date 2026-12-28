@@ -47,9 +47,9 @@
 #   oidc (default): npm trusted publishing. No token reaches the publish job, so
 #     a missing trusted publisher fails loudly. Register the CALLER workflow
 #     file (not this one) for each package:
-#       npm trust github <pkg> --file release.yml --repo Algoshred/<repo> --allow-publish --yes
+#       npm trust github <pkg> --file release.yml --repo BurdenOff/<repo> --allow-publish --yes
 #     and keep package.json "repository" at
-#     git+https://github.com/Algoshred/<repo>.git (npm compares it with the
+#     git+https://github.com/BurdenOff/<repo>.git (npm compares it with the
 #     repository in the OIDC token). A package that was never published needs
 #     its first publish by hand before a trusted publisher can be added.
 #   token: the NPM_TOKEN secret (for example the public vibe-plugin-* repos and
@@ -75,7 +75,7 @@
 # Caller permissions: the calling job grants `contents: read` and
 # `id-token: write` (both modes: the publish job always requests it).
 #
-# Access: algoshred/ci-workflows is private. Its Actions access level must be
+# Access: BurdenOff/ci-workflows is private. Its Actions access level must be
 # "organization" (Settings -> Actions -> Access) for other org repos to call this.
 
 name: Release (npm, reusable)
